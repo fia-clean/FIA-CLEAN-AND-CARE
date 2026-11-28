@@ -11,11 +11,20 @@ import {
     round2,
     calculateBillTotals,
     allocatePaymentFIFO,
+    previewPaymentAllocationFIFO,
+    normalizeBillRecord,
+    computeCustomerPendingSummary,
     calculateDayBookSummary,
     calculateCustomerLedger
 } from '../modules/core/accounting-engine.js';
 import { reconcilePurchase } from '../modules/operations/purchases.js';
-import { normalizePurchases, state } from '../modules/core/state.js';
+import { normalizePurchases, normalizeCustomerRecords, state } from '../modules/core/state.js';
+import {
+    settleCustomerDuesInState,
+    auditAndRepairCustomerBalances,
+    getCustomerTotalPendingDue
+} from '../modules/customers/customer.js';
+import { calculateInvoicePreviewBalances } from '../modules/billing/invoice-preview.js';
 
 let passed = 0;
 let failed = 0;
@@ -598,6 +607,237 @@ const purchWithReturn = {
 reconcilePurchase(purchWithReturn, false);
 assertEqual(purchWithReturn.netPurchaseAmount, 800, 'Test 54: Net purchase amount is 800 after 200 return');
 assertEqual(purchWithReturn.balance, 0, 'Test 54: Balance due remains 0 on cash refund return');
+
+// -------------------------------------------------------------
+// GROUP 7: One-Time Due Settlement & Balance Audit Regression (Tests 55-61)
+// -------------------------------------------------------------
+console.log('\n--- GROUP 7: One-Time Due Settlement & Balance Audit Regression ---');
+
+// Test 55: Cocos Bakery scenario — ₹2035 total dues across 3 bills (1000 + 485 + 550),
+// where Bill 2 has previousDue=1000 and unpaid balance=485.
+// Settling ₹1000 must leave exactly ₹1035 (485 + 550), NEVER wiping Bill 2 to leave ₹550.
+state.customers = [
+    {
+        id: 'bill_cocos_1',
+        billNo: 'CLN-0201',
+        name: 'COCOS BAKERY',
+        date: '2026-11-10',
+        grandTotal: 1000,
+        paidAmount: 0,
+        pendingAmount: 1000,
+        previousDue: 0,
+        totalReceived: 0,
+        paymentHistory: []
+    },
+    {
+        id: 'bill_cocos_2',
+        billNo: 'CLN-0202',
+        name: 'COCOS BAKERY',
+        date: '2026-11-18',
+        grandTotal: 985,
+        paidAmount: 500,
+        pendingAmount: 485,
+        previousDue: 1000,
+        totalWithDue: 1985,
+        totalReceived: 500,
+        paymentHistory: []
+    },
+    {
+        id: 'bill_cocos_3',
+        billNo: 'CLN-0203',
+        name: 'COCOS BAKERY',
+        date: '2026-11-25',
+        grandTotal: 550,
+        paidAmount: 0,
+        pendingAmount: 550,
+        previousDue: 1485,
+        totalWithDue: 2035,
+        totalReceived: 0,
+        paymentHistory: []
+    }
+];
+state.cosSales = [];
+
+const cocosBefore = getCustomerTotalPendingDue('COCOS BAKERY');
+assertEqual(cocosBefore.totalPending, 2035, 'Test 55: Initial Cocos Bakery total due is 2035');
+
+const cocosRes = settleCustomerDuesInState({
+    customerName: 'COCOS BAKERY',
+    payAmt: 1000,
+    payMode: 'Cash',
+    payDate: '2026-11-28',
+    payNote: 'One-time settlement'
+});
+assert(cocosRes.ok, 'Test 55: Settlement succeeded');
+assertEqual(cocosRes.receiptData.remainingDue, 1035, 'Test 55: Receipt remaining due is 1035');
+
+// Run post-settlement normalizers/auditors (just as UI & Firebase sync do)
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+
+const cocosAfter = getCustomerTotalPendingDue('COCOS BAKERY');
+assertEqual(cocosAfter.totalPending, 1035, 'Test 55: Total pending after audit & normalize remains exactly 1035 (not 550)');
+assertEqual(state.customers[0].pendingAmount, 0, 'Test 55: Bill 1 (1000) cleared');
+assertEqual(state.customers[1].pendingAmount, 485, 'Test 55: Bill 2 (485) preserved intact');
+assertEqual(state.customers[1].previousDueSettled || 0, 0, 'Test 55: Bill 2 previousDueSettled not falsely inflated');
+assertEqual(state.customers[2].pendingAmount, 550, 'Test 55: Bill 3 (550) preserved intact');
+
+// Test 56: Invoice preview for Bill 2 shows live net due = 485 (current bill 485 + live older pending 0)
+const previewBill2 = calculateInvoicePreviewBalances(state.customers[1]);
+assertEqual(previewBill2.finalPending, 485, 'Test 56: Invoice preview for Bill 2 reflects settled older bill (485 due)');
+
+// Test 57: Pre-corrupted bill (unpaid bill with falsely inflated previousDueSettled & totalReceived) is repaired safely
+state.customers = [
+    {
+        id: 'bill_c1',
+        billNo: 'CLN-0301',
+        name: 'TEST SHOP',
+        date: '2026-11-10',
+        grandTotal: 1000,
+        paidAmount: 1000,
+        pendingAmount: 0
+    },
+    {
+        id: 'bill_c2',
+        billNo: 'CLN-0302',
+        name: 'TEST SHOP',
+        date: '2026-11-15',
+        grandTotal: 485,
+        paidAmount: 0,
+        pendingAmount: 485,
+        previousDue: 1000,
+        previousDueSettled: 1000,
+        totalReceived: 1000
+    }
+];
+auditAndRepairCustomerBalances();
+assertEqual(state.customers[1].pendingAmount, 485, 'Test 57: Corrupted unpaid bill pendingAmount (485) is NOT wiped to 0');
+assertEqual(state.customers[1].previousDueSettled, 0, 'Test 57: Corrupted previousDueSettled cleared');
+assertEqual(state.customers[1].totalReceived, 0, 'Test 57: Corrupted totalReceived repaired to actual paidAmount');
+
+// Test 58: Bill with excess retained as credit does NOT auto-deduct older pending dues during audit
+state.customers = [
+    {
+        id: 'bill_cr1',
+        billNo: 'CLN-0401',
+        name: 'CREDIT SHOP',
+        date: '2026-11-01',
+        grandTotal: 300,
+        paidAmount: 0,
+        pendingAmount: 300
+    },
+    {
+        id: 'bill_cr2',
+        billNo: 'CLN-0402',
+        name: 'CREDIT SHOP',
+        date: '2026-11-10',
+        grandTotal: 500,
+        paidAmount: 500,
+        pendingAmount: 0,
+        totalReceived: 700,
+        excessAmount: 200,
+        excessRetainedAsCredit: true,
+        creditAmount: 200
+    }
+];
+auditAndRepairCustomerBalances();
+assertEqual(state.customers[0].pendingAmount, 300, 'Test 58: Retained credit/excess is not re-allocated to older unpaid bill');
+
+// Test 59: Stock return applied to due + settlement + normalizeCustomerRecords does NOT resurrect returned due
+state.customers = [
+    {
+        id: 'bill_ret_1',
+        billNo: 'CLN-0501',
+        name: 'RETURN SHOP',
+        date: '2026-11-20',
+        grandTotal: 1000,
+        paidAmount: 0,
+        pendingAmount: 700,
+        returnedAmount: 300,
+        returns: [{ returnAmount: 300, refundType: 'due' }],
+        paymentHistory: []
+    }
+];
+const retSettle = settleCustomerDuesInState({
+    customerName: 'RETURN SHOP',
+    payAmt: 700,
+    payMode: 'Cash',
+    payDate: '2026-11-28'
+});
+assert(retSettle.ok, 'Test 59: Return-adjusted due settled');
+normalizeCustomerRecords();
+assertEqual(state.customers[0].pendingAmount, 0, 'Test 59: Returned due stays 0 after normalizeCustomerRecords');
+assertEqual(state.customers[0].paidAmount, 700, 'Test 59: Paid amount equals net collectible 700');
+
+// Test 60: Legacy cosmetics sale (paid field without paidAmount) settles accurately
+state.customers = [];
+state.cosSales = [
+    {
+        id: 'cos_leg_1',
+        billNo: 'COS-0010',
+        customer: 'COS SHOP',
+        date: '2026-11-12',
+        total: 1000,
+        paid: 200,
+        balance: 800
+    }
+];
+const cosSettle = settleCustomerDuesInState({
+    customerName: 'COS SHOP',
+    payAmt: 500,
+    payMode: 'UPI',
+    payDate: '2026-11-28'
+});
+assert(cosSettle.ok, 'Test 60: Legacy cosSale settled');
+assertEqual(state.cosSales[0].paidAmount, 700, 'Test 60: Legacy cosSale paidAmount includes prior paid (200 + 500 = 700)');
+assertEqual(state.cosSales[0].pendingAmount, 300, 'Test 60: Legacy cosSale pendingAmount is 300');
+
+// Test 61: Same-date bills settle strictly in ascending billNo order
+state.customers = [
+    { id: 'sd2', billNo: 'CLN-0602', name: 'SAME DAY', date: '2026-11-28', grandTotal: 500, paidAmount: 0, pendingAmount: 500 },
+    { id: 'sd1', billNo: 'CLN-0601', name: 'SAME DAY', date: '2026-11-28', grandTotal: 400, paidAmount: 0, pendingAmount: 400 }
+];
+state.cosSales = [];
+settleCustomerDuesInState({ customerName: 'SAME DAY', payAmt: 400, payDate: '2026-11-28' });
+assertEqual(state.customers[1].pendingAmount, 0, 'Test 61: Earlier billNo CLN-0601 settled first on same date');
+assertEqual(state.customers[0].pendingAmount, 500, 'Test 61: Later billNo CLN-0602 untouched');
+
+// Test 62: Unified summary includes BOTH Cleaning and Cosmetics dues without party-specific hardcoding
+state.customers = [
+    { id: 'bismi_1', billNo: 'CLN-0115', name: 'BISMI STORE ALANALLUR', date: '2026-11-10', grandTotal: 395, paidAmount: 0, pendingAmount: 395 }
+];
+state.cosSales = [
+    { id: 'bismi_cos', billNo: 'COS-0021', customer: 'BISMI STORE ALANALLUR', date: '2026-11-20', grandTotal: 205, paidAmount: 0, pendingAmount: 205 }
+];
+const unifiedSummary = computeCustomerPendingSummary({ customers: state.customers, cosSales: state.cosSales });
+assertEqual(unifiedSummary.totalPending, 600, 'Test 62: Unified dashboard summary combines Cleaning (395) + Cosmetics (205) = 600');
+
+// Paying off Bismi Store's 600 must stay 0 after auditAndRepairCustomerBalances (no hardcoded 395 snap-back)
+const bismiSettle = settleCustomerDuesInState({ customerName: 'BISMI STORE ALANALLUR', payAmt: 600, payDate: '2026-11-28' });
+assert(bismiSettle.ok, 'Test 62: Settled all 600');
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('BISMI STORE ALANALLUR').totalPending, 0, 'Test 62: Paid customer due stays 0 after audit & normalize (no party override)');
+
+// Test 63: Dry-run previewPaymentAllocationFIFO matches actual settleCustomerDuesInState allocation
+state.customers = [
+    { id: 'p1', billNo: 'CLN-0701', name: 'PREVIEW TEST', date: '2026-11-01', grandTotal: 400, paidAmount: 0, pendingAmount: 400 },
+    { id: 'p2', billNo: 'CLN-0702', name: 'PREVIEW TEST', date: '2026-11-05', grandTotal: 700, paidAmount: 0, pendingAmount: 700 }
+];
+state.cosSales = [];
+const previewRes = previewPaymentAllocationFIFO({ payAmt: 650, unpaidBills: state.customers });
+assertEqual(previewRes.totalDue, 1100, 'Test 63: Preview total due is 1100');
+assertEqual(previewRes.remainingDue, 450, 'Test 63: Preview remaining due is 450');
+assertEqual(previewRes.allocations[0].cleared, true, 'Test 63: Preview marks bill 1 cleared');
+assertEqual(previewRes.allocations[1].remainingBalance, 450, 'Test 63: Preview shows 450 balance on bill 2');
+// Dry-run must NOT mutate bills
+assertEqual(state.customers[0].pendingAmount, 400, 'Test 63: Dry-run preview does not mutate state');
+settleCustomerDuesInState({ customerName: 'PREVIEW TEST', payAmt: 650, payDate: '2026-11-28' });
+assertEqual(getCustomerTotalPendingDue('PREVIEW TEST').totalPending, previewRes.remainingDue, 'Test 63: Actual settlement matches preview exactly');
+
+// Reset test state
+state.customers = [];
+state.cosSales = [];
 
 console.log('\n================================================================');
 if (failed === 0) {

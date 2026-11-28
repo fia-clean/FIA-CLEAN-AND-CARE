@@ -2,7 +2,8 @@
  * FIA CLEAN & CARE - Invoice Preview, WhatsApp Direct Photo Share & Thermal Printing
  */
 
-import { state, formatDateDDMMYYYY } from '../core/state.js';
+import { state, formatDateDDMMYYYY, dateSortValue, isCustItemDeleted } from '../core/state.js';
+import { round2, normalizeBillRecord, compareBillsChronological } from '../core/accounting-engine.js';
 
 export function closeBillPreview() {
     state.isPreviewOpen = false;
@@ -100,7 +101,27 @@ export function calculateInvoicePreviewBalances(c) {
         if (prevDueSettledVal >= prevDueVal - 0.01 && (paidVal >= totalWithDueVal - 0.01 || thisBillPending <= 0.001)) {
             finalPending = 0;
         } else {
-            finalPending = Math.max(0, Math.round((totalWithDueVal - paidVal) * 100) / 100);
+            const custName = String(c?.name || c?.customer || '').trim().toUpperCase();
+            let olderBills = [];
+            if (custName) {
+                const isStrictlyOlder = (rec) => {
+                    if (!rec || isCustItemDeleted(rec) || rec.isCancelled || rec.status === 'cancelled') return false;
+                    if (c?.id && rec.id && String(rec.id) === String(c.id)) return false;
+                    if (c?.billNo && rec.billNo && String(rec.billNo) === String(c.billNo)) return false;
+                    return compareBillsChronological(rec, c) < 0;
+                };
+                olderBills = [
+                    ...(state.customers || []).filter(x => x && x.billNo && String(x.name || '').trim().toUpperCase() === custName && isStrictlyOlder(x)),
+                    ...(state.cosSales || []).filter(s => s && s.billNo && String(s.customer || s.name || '').trim().toUpperCase() === custName && isStrictlyOlder(s))
+                ];
+            }
+
+            if (olderBills.length > 0) {
+                const liveOlderPending = round2(olderBills.reduce((sum, item) => sum + normalizeBillRecord(item).pendingAmount, 0));
+                finalPending = Math.max(0, round2(thisBillPending + Math.min(prevDueVal, liveOlderPending)));
+            } else {
+                finalPending = Math.max(0, round2(totalWithDueVal - paidVal));
+            }
         }
     } else {
         finalPending = thisBillPending;

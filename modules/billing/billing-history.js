@@ -16,28 +16,25 @@ import {
 } from '../core/state.js';
 import { syncToFirebase, pullFromFirebase } from '../core/db.js';
 import { isAuthorizedPin } from '../core/auth.js';
+import { normalizeBillRecord, compareBillsChronological } from '../core/accounting-engine.js';
 
 export let salesHistoryPeriod = 'all'; // 'all', 'today', 'this_week', 'this_month', 'custom'
 export let salesHistoryStartDate = '';
 export let salesHistoryEndDate = '';
 
 export function normalizeCosSale(s) {
-    const safeItems = Array.isArray(s?.items) ? s.items : (s?.items && typeof s.items === 'object' ? Object.values(s.items) : []);
-    const itemsTotal = safeItems.reduce((sum, item) => sum + Number(item?.total || 0), 0);
-    const grandTotal = Number(s?.grandTotal !== undefined ? s.grandTotal : (s?.netTotal !== undefined ? s.netTotal : (s?.total !== undefined ? s.total : itemsTotal)));
-    const paidAmount = Number(s?.paidAmount !== undefined ? s.paidAmount : (s?.paid !== undefined ? s.paid : grandTotal));
-    const pendingAmount = Math.max(0, Number(s?.pendingAmount !== undefined ? s.pendingAmount : (s?.balance !== undefined ? s.balance : (grandTotal - paidAmount))));
+    const norm = normalizeBillRecord(s);
     return {
         customer: s?.customer || s?.name || 'Walk-in',
-        phone: s?.phone || '',
-        date: s?.date || '',
-        billNo: s?.billNo || '',
-        saleType: s?.saleType || 'Retail',
-        paymentMode: s?.paymentMode || 'Cash',
-        items: safeItems,
-        grandTotal,
-        paidAmount,
-        pendingAmount
+        phone: norm.phone,
+        date: norm.date,
+        billNo: norm.billNo,
+        saleType: norm.saleType,
+        paymentMode: norm.paymentMode,
+        items: norm.items,
+        grandTotal: norm.grandTotal,
+        paidAmount: norm.paidAmount,
+        pendingAmount: norm.pendingAmount
     };
 }
 

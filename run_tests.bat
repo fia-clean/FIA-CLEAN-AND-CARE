@@ -4,24 +4,24 @@ color 0A
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - AUTOMATED REGRESSION TESTS
-echo                  Version: v52.0.0 (Locked Milestone)
+echo                  Version: v52.0.3 (Unified Accounting Engine)
 echo ====================================================================
 echo.
 
 cd /d "%~dp0"
 
-echo Running 117 Automated Business, Accounting and FIFO Tests...
+echo Running Automated Business, Accounting, FIFO & Product Analysis Tests...
 echo.
 
 where bun >nul 2>nul
 if %errorlevel% equ 0 (
-    bun tests/accounting-engine.test.js
+    bun tests/accounting-engine.test.js && bun tests/product-analysis.test.js
     goto check_result
 )
 
 where node >nul 2>nul
 if %errorlevel% equ 0 (
-    node tests/accounting-engine.test.js
+    node tests/accounting-engine.test.js && node tests/product-analysis.test.js
     goto check_result
 )
 
@@ -42,7 +42,7 @@ if %errorlevel% neq 0 (
 
 echo.
 echo ====================================================================
-echo [SUCCESS] All 117 tests passed! App calculations are 100%% verified.
+echo [SUCCESS] All automated tests passed! App calculations are 100%% verified.
 echo ====================================================================
 echo.
 pause

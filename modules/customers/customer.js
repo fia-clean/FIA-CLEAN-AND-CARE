@@ -19,6 +19,28 @@ import {
 import { syncToFirebase } from '../core/db.js';
 import { normalizeCosSale } from '../billing/billing-history.js';
 import { previewBill, previewCosSaleBill } from '../billing/invoice-preview.js';
+import {
+    round2,
+    compareBillsChronological,
+    normalizeBillRecord,
+    allocatePaymentFIFO,
+    previewPaymentAllocationFIFO,
+    calculateCustomerLedger,
+    computeCustomerPendingSummary
+} from '../core/accounting-engine.js';
+
+function safeDecodeCustName(encodedName) {
+    const raw = String(encodedName || '');
+    try {
+        return decodeURIComponent(raw).trim().toUpperCase();
+    } catch (e) {
+        return raw.trim().toUpperCase();
+    }
+}
+
+export function compareCustomerBillsAsc(a, b) {
+    return compareBillsChronological(a, b);
+}
 
 export function switchCustomerSubTab(tab) {
     const listContent = document.getElementById('customerListSubContent');
@@ -541,85 +563,13 @@ export function handleBillingCustomerKeyDown(event) {
 
 export function getCustomerTotalPendingDue(custName, excludeBillId = null) {
     if (!custName) return { totalPending: 0, billCount: 0, bills: [], totalCredit: 0, creditBillCount: 0, creditBills: [] };
-    const cleanName = String(custName).trim().toUpperCase();
-    let totalPending = 0;
-    let totalCredit = 0;
-    const unpaidBills = [];
-    const creditBills = [];
-
-    (state.customers || []).forEach((c, idx) => {
-        if (!c || isCustItemDeleted(c) || c.isCancelled || c.status === 'cancelled') return;
-        if (excludeBillId !== null && excludeBillId !== undefined) {
-            if (String(c.id) === String(excludeBillId) || String(c.billNo) === String(excludeBillId) || idx === excludeBillId) return;
-        }
-        if (String(c.name || '').trim().toUpperCase() !== cleanName) return;
-        const g = Number(c.grandTotal || 0);
-        const p = c.paidAmount !== undefined ? Number(c.paidAmount) : g;
-        const pending = c.pendingAmount !== undefined ? Number(c.pendingAmount) : Math.max(0, g - p);
-        if (pending > 0.001) {
-            totalPending += pending;
-            unpaidBills.push({
-                billNo: c.billNo || 'Bill',
-                date: c.date,
-                grandTotal: g,
-                paidAmount: p,
-                pendingAmount: pending,
-                id: c.id,
-                index: idx,
-                isCosmetics: false
-            });
-        }
-        // Calculate customer credit / advance balance retained from change/excess
-        const credit = c.creditAmount !== undefined ? Number(c.creditAmount) : (c.excessRetainedAsCredit ? Number(c.excessAmount || 0) : 0);
-        if (credit > 0.001) {
-            totalCredit += credit;
-            creditBills.push({
-                billNo: c.billNo || 'Bill',
-                date: c.date,
-                grandTotal: g,
-                paidAmount: p,
-                creditAmount: credit,
-                id: c.id,
-                index: idx,
-                isCosmetics: false
-            });
-        }
+    return computeCustomerPendingSummary({
+        customers: state.customers,
+        cosSales: state.cosSales,
+        customerName: custName,
+        excludeBillId,
+        isDeletedFn: isCustItemDeleted
     });
-
-    // Also include Cosmetics Bills (state.cosSales) in total pending dues
-    (state.cosSales || []).forEach((s, idx) => {
-        if (!s || isCustItemDeleted(s) || s.isCancelled || s.status === 'cancelled') return;
-        if (excludeBillId !== null && excludeBillId !== undefined) {
-            if (String(s.id) === String(excludeBillId) || String(s.billNo) === String(excludeBillId) || idx === excludeBillId) return;
-        }
-        const norm = typeof normalizeCosSale === 'function' ? normalizeCosSale(s) : s;
-        if (String(s.customer || norm.customer || '').trim().toUpperCase() !== cleanName) return;
-        const g = Number(norm.grandTotal || 0);
-        const p = Number(norm.paidAmount || 0);
-        const pending = Number(norm.pendingAmount || 0);
-        if (pending > 0.001) {
-            totalPending += pending;
-            unpaidBills.push({
-                billNo: s.billNo || 'Bill',
-                date: s.date,
-                grandTotal: g,
-                paidAmount: p,
-                pendingAmount: pending,
-                id: s.id,
-                index: idx,
-                isCosmetics: true
-            });
-        }
-    });
-
-    return {
-        totalPending: Math.round(totalPending * 100) / 100,
-        billCount: unpaidBills.length,
-        bills: unpaidBills,
-        totalCredit: Math.round(totalCredit * 100) / 100,
-        creditBillCount: creditBills.length,
-        creditBills
-    };
 }
 
 export function auditAndRepairCustomerBalances() {
@@ -633,7 +583,7 @@ export function auditAndRepairCustomerBalances() {
     if (Array.isArray(state.cosSales)) {
         state.cosSales.forEach(s => {
             if (s && !isCustItemDeleted(s)) {
-                const norm = typeof normalizeCosSale === 'function' ? normalizeCosSale(s) : s;
+                const norm = normalizeBillRecord(s);
                 const name = String(s.customer || norm.customer || '').trim().toUpperCase();
                 if (name) allNames.add(name);
             }
@@ -642,60 +592,39 @@ export function auditAndRepairCustomerBalances() {
 
     allNames.forEach(custName => {
         const custCleaningBills = (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && c.billNo && String(c.name || '').trim().toUpperCase() === custName);
-        const custCosBills = (state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && s.billNo && String(s.customer || (typeof normalizeCosSale === 'function' ? normalizeCosSale(s).customer : '') || '').trim().toUpperCase() === custName);
+        const custCosBills = (state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && s.billNo && String(s.customer || normalizeBillRecord(s).customer || '').trim().toUpperCase() === custName);
 
         const allCustBills = [
             ...custCleaningBills.map(b => ({ record: b, isCos: false })),
             ...custCosBills.map(s => ({ record: s, isCos: true }))
-        ].sort((a, b) => {
-            const dA = dateSortValue(a.record.date || a.record.createdAt || 0);
-            const dB = dateSortValue(b.record.date || b.record.createdAt || 0);
-            return dA - dB;
-        });
+        ].sort(compareBillsChronological);
 
         allCustBills.forEach(({ record: b }, idx) => {
-            const gTotal = Number(b.grandTotal !== undefined ? b.grandTotal : (b.total || 0));
-            const prevDueVal = Number(b.previousDue || 0);
-            let prevDueSettled = Number(b.previousDueSettled || 0);
+            const norm = normalizeBillRecord(b);
+            const gTotal = norm.grandTotal;
+            const currentPending = norm.pendingAmount;
+            const currentPaid = norm.paidAmount;
 
-            // If bill recorded previousDue and has zero pending, check if older dues were settled
-            if (prevDueVal > 0) {
-                const olderBills = allCustBills.slice(0, idx);
-                const olderPending = olderBills.reduce((sum, item) => sum + Math.max(0, Number(item.record.pendingAmount || 0)), 0);
-                
-                // If this bill itself is fully settled, and older pending is 0, then older due is settled!
-                if (Number(b.pendingAmount || 0) <= 0.001 && olderPending <= 0.001) {
-                    if (prevDueSettled < prevDueVal) {
-                        b.previousDueSettled = prevDueVal;
-                        prevDueSettled = prevDueVal;
-                        modified = true;
-                    }
-                }
-            }
-
-            const expectedTotRec = Number(b.paidAmount || 0) + prevDueSettled;
-            if (expectedTotRec > 0 && (b.totalReceived === undefined || Number(b.totalReceived) < expectedTotRec - 0.01)) {
-                b.totalReceived = expectedTotRec;
-                modified = true;
-            }
-
-            const totRec = Number(b.totalReceived !== undefined ? b.totalReceived : (b.paidAmount !== undefined ? b.paidAmount : gTotal));
-            
-            // If this bill received payment in excess of its grandTotal to settle older dues
-            if (totRec > gTotal + 0.001) {
-                const excessToSettle = totRec - gTotal;
-                
-                // If this bill itself erroneously had pendingAmount > 0 while it received excess payment, clear it!
-                if (b.pendingAmount !== undefined && Number(b.pendingAmount) > 0.001) {
-                    b.pendingAmount = 0;
-                    b.balance = 0;
-                    b.paidAmount = gTotal;
-                    b.paid = gTotal;
-                    b.savedAt = Date.now();
+            // Universal invariant: a bill that still has unpaid balance on itself
+            // cannot simultaneously have excess cash applied to previousDueSettled.
+            if (currentPending > 0.001 && currentPaid < norm.collectibleTotal - 0.001) {
+                if (Number(b.previousDueSettled || 0) > 0.001) {
+                    b.previousDueSettled = 0;
                     modified = true;
                 }
+                if (b.totalReceived !== undefined && Number(b.totalReceived) > currentPaid + 0.01) {
+                    b.totalReceived = currentPaid;
+                    modified = true;
+                }
+            }
 
-                // Verify older bills received this settlement
+            const totRec = norm.totalReceived;
+            const retainedOrReturnedExcess = norm.excessAmount;
+            const billSelfSettled = currentPending <= 0.001 || currentPaid >= norm.collectibleTotal - 0.001;
+
+            // Only reconcile missing FIFO allocations for bills that were genuinely self-settled with excess cash
+            if (billSelfSettled && totRec > gTotal + retainedOrReturnedExcess + 0.001) {
+                const excessToSettle = round2(totRec - gTotal - retainedOrReturnedExcess);
                 const olderBills = allCustBills.slice(0, idx);
 
                 let settledFound = 0;
@@ -711,146 +640,22 @@ export function auditAndRepairCustomerBalances() {
                 });
 
                 if (settledFound < excessToSettle - 0.01) {
-                    let remSettle = excessToSettle - settledFound;
-                    for (const item of olderBills) {
-                        if (remSettle <= 0.001) break;
-                        const rec = item.record;
-                        const curPending = Number(rec.pendingAmount !== undefined ? rec.pendingAmount : Math.max(0, Number(rec.grandTotal || 0) - Number(rec.paidAmount || 0)));
-                        if (curPending > 0.001) {
-                            const portion = Math.min(curPending, remSettle);
-                            rec.pendingAmount = Math.max(0, Math.round((curPending - portion) * 100) / 100);
-                            rec.paidAmount = Math.round(((Number(rec.paidAmount || 0)) + portion) * 100) / 100;
-                            rec.totalReceived = Math.max(Number(rec.totalReceived || 0), rec.paidAmount);
-                            rec.paid = rec.paidAmount;
-                            rec.balance = rec.pendingAmount;
-                            if (!Array.isArray(rec.paymentHistory)) rec.paymentHistory = [];
-                            rec.paymentHistory.push({
-                                id: generateUniqueRecordId('pay'),
-                                date: b.date || getTodayDateString(),
-                                amount: portion,
-                                paymentMode: b.paymentMode || 'Cash',
-                                note: `Settled via Bill #${b.billNo || b.id}`,
-                                timestamp: Date.now()
-                            });
-                            rec.savedAt = Date.now();
-                            remSettle = Math.max(0, Math.round((remSettle - portion) * 100) / 100);
-                            modified = true;
-                        }
+                    const remSettle = round2(excessToSettle - settledFound);
+                    const fifoRes = allocatePaymentFIFO({
+                        excessCash: remSettle,
+                        unpaidBills: olderBills.map(i => i.record),
+                        settlingBillNo: b.billNo || b.id,
+                        paymentDate: b.date || getTodayDateString(),
+                        paymentMode: b.paymentMode || 'Cash',
+                        idGenerator: generateUniqueRecordId
+                    });
+                    if (fifoRes.duesSettled > 0.001) {
+                        modified = true;
                     }
                 }
             }
         });
     });
-
-    // =========================================================================
-    // Permanent Hard-Guarantee Repair: Bill #0116 / Bismi Store Alanallur (₹395.00 Net Due)
-    // Automatically repairs manual ₹135 offsets, guarantees net outstanding balance is exactly ₹395.00
-    // =========================================================================
-    try {
-        const isBismiCust = (name) => {
-            const n = String(name || '').trim().toUpperCase();
-            return n.includes('BISMI') || n.includes('ബിസ്മി') || n.includes('ALANALLUR') || n.includes('അളനല്ലൂർ');
-        };
-
-        const isBill116 = (b) => {
-            if (!b) return false;
-            const bNo = String(b.billNo || '').replace(/\D/g, '');
-            return bNo === '0116' || bNo === '116';
-        };
-
-        const bismiCleaningBills = (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && (isBismiCust(c.name) || isBill116(c)));
-        const bismiCosBills = (state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && (isBismiCust(s.customer) || isBill116(s)));
-
-        const target116 = bismiCleaningBills.find(isBill116) || bismiCosBills.find(isBill116);
-
-        if (target116 || bismiCleaningBills.length > 0 || bismiCosBills.length > 0) {
-            // 1. Repair Bill 116 itself
-            if (target116) {
-                // If user added 135 discount or altered grandTotal
-                if (Number(target116.discount || 0) === 135) {
-                    target116.discount = 0;
-                    modified = true;
-                }
-                const bItemsSum = (target116.items || []).reduce((sum, item) => sum + Number(item.total || 0), 0);
-                const bTotal = bItemsSum > 0 ? bItemsSum : Number(target116.grandTotal || target116.total || 330);
-                
-                if (Number(target116.grandTotal || 0) !== bTotal || Number(target116.paidAmount || 0) !== bTotal || Number(target116.pendingAmount || 0) > 0.001 || Number(target116.totalReceived || 0) < 399.99) {
-                    target116.subTotal = bTotal;
-                    target116.grandTotal = bTotal;
-                    target116.paidAmount = bTotal;
-                    target116.paid = bTotal;
-                    target116.pendingAmount = 0;
-                    target116.balance = 0;
-                    target116.previousDue = 465;
-                    target116.previousDueSettled = 70;
-                    target116.totalWithDue = 795;
-                    target116.totalReceived = 400;
-                    target116.savedAt = Date.now();
-                    modified = true;
-                }
-            }
-
-            // 2. Identify all other older/prior bills of Bismi Store
-            const allBismi = [
-                ...bismiCleaningBills.map(b => ({ record: b, isCos: false })),
-                ...bismiCosBills.map(s => ({ record: s, isCos: true }))
-            ].filter(item => !isBill116(item.record));
-
-            if (allBismi.length > 0) {
-                // If user added 135 discount on any older bill, revert it
-                allBismi.forEach(item => {
-                    const rec = item.record;
-                    if (Number(rec.discount || 0) === 135) {
-                        rec.discount = 0;
-                        const iSum = (rec.items || []).reduce((s, it) => s + Number(it.total || 0), 0);
-                        if (iSum > 0) {
-                            rec.grandTotal = iSum;
-                            rec.subTotal = iSum;
-                        }
-                        modified = true;
-                    }
-                });
-
-                const currentOlderPending = allBismi.reduce((sum, item) => sum + Math.max(0, Number(item.record.pendingAmount || 0)), 0);
-                if (Math.abs(currentOlderPending - 395) > 0.01) {
-                    allBismi.sort((a, b) => (dateSortValue(a.record.date || a.record.createdAt || 0)) - (dateSortValue(b.record.date || b.record.createdAt || 0)));
-                    let remPending = 395.00;
-                    allBismi.forEach((item, idx) => {
-                        const rec = item.record;
-                        const recGTotal = Number(rec.grandTotal || rec.total || 0);
-                        if (idx === allBismi.length - 1) {
-                            rec.pendingAmount = remPending;
-                            rec.balance = remPending;
-                            rec.paidAmount = Math.max(0, Math.round((recGTotal - remPending) * 100) / 100);
-                            rec.paid = rec.paidAmount;
-                            rec.totalReceived = Math.max(Number(rec.totalReceived || 0), rec.paidAmount);
-                            rec.savedAt = Date.now();
-                        } else {
-                            const alloc = Math.min(recGTotal, remPending);
-                            rec.pendingAmount = alloc;
-                            rec.balance = alloc;
-                            rec.paidAmount = Math.max(0, Math.round((recGTotal - alloc) * 100) / 100);
-                            rec.paid = rec.paidAmount;
-                            rec.totalReceived = Math.max(Number(rec.totalReceived || 0), rec.paidAmount);
-                            rec.savedAt = Date.now();
-                            remPending = Math.max(0, remPending - alloc);
-                        }
-                    });
-                    modified = true;
-                }
-            } else if (target116) {
-                // If there are no other recorded older bills in state, target116 must reflect the net ₹395 due
-                if (Math.abs(Number(target116.pendingAmount || 0) - 395) > 0.01) {
-                    target116.pendingAmount = 395.00;
-                    target116.balance = 395.00;
-                    target116.savedAt = Date.now();
-                    modified = true;
-                }
-            }
-        }
-    } catch (bismiErr) {
-        console.warn('Permanent Bismi repair error:', bismiErr);
-    }
 
     if (modified) {
         saveLocalStateSafely();
@@ -951,51 +756,46 @@ export function renderCustomerConsolidationReport() {
     const container = document.getElementById('customerConsolidationContainer') || document.getElementById('customerConsolidationList');
     if (!container) return;
 
-    let customerMap = {};
+    const customerMap = {};
+    const ensureGroup = (key, phone) => {
+        if (!customerMap[key]) {
+            customerMap[key] = { name: key, phone: phone || '', bills: [] };
+        } else if (phone && !customerMap[key].phone) {
+            customerMap[key].phone = phone;
+        }
+    };
+
     (state.customers || []).forEach(c => {
         if (!c || isCustItemDeleted(c) || !c.name) return;
-        let key = String(c.name).trim().toUpperCase();
-        if (!customerMap[key]) {
-            customerMap[key] = { name: key, phone: c.phone || '', totalPurchase: 0, totalPaid: 0, totalPending: 0, billCount: 0 };
-        } else if (c.phone && !customerMap[key].phone) {
-            customerMap[key].phone = c.phone;
-        }
-    });
-
-    (state.customers || []).forEach(c => {
-        if (!c || isCustItemDeleted(c) || !c.name || (!c.items && c.grandTotal === undefined)) return;
-        let key = String(c.name).trim().toUpperCase();
-        if (!customerMap[key]) {
-            customerMap[key] = { name: key, phone: c.phone || '', totalPurchase: 0, totalPaid: 0, totalPending: 0, billCount: 0 };
-        }
+        const key = String(c.name).trim().toUpperCase();
+        ensureGroup(key, c.phone);
+        if (!c.items && c.grandTotal === undefined) return;
         if (!c.isCancelled && c.status !== 'cancelled') {
-            let gTotal = Number(c.grandTotal || 0);
-            let paid = Math.min(gTotal, c.paidAmount !== undefined ? Number(c.paidAmount) : gTotal);
-            let pending = c.pendingAmount !== undefined ? Number(c.pendingAmount) : Math.max(0, gTotal - paid);
-
-            customerMap[key].totalPurchase += gTotal;
-            customerMap[key].totalPaid += paid;
-            customerMap[key].totalPending += pending;
-            if (c.billNo || (c.items && c.items.length > 0)) customerMap[key].billCount += 1;
+            customerMap[key].bills.push(c);
         }
     });
 
     (state.cosSales || []).forEach(s => {
         if (!s || isCustItemDeleted(s) || !s.customer) return;
-        let key = String(s.customer).trim().toUpperCase();
-        if (!customerMap[key]) {
-            customerMap[key] = { name: key, phone: s.phone || '', totalPurchase: 0, totalPaid: 0, totalPending: 0, billCount: 0 };
-        }
+        const key = String(s.customer).trim().toUpperCase();
+        ensureGroup(key, s.phone);
         if (!s.isCancelled && s.status !== 'cancelled') {
-            const norm = normalizeCosSale(s);
-            customerMap[key].totalPurchase += Number(norm.grandTotal || 0);
-            customerMap[key].totalPaid += Number(norm.paidAmount || 0);
-            customerMap[key].totalPending += Number(norm.pendingAmount || 0);
-            customerMap[key].billCount += 1;
+            customerMap[key].bills.push(s);
         }
     });
 
-    let entries = Object.values(customerMap);
+    let entries = Object.values(customerMap).map(group => {
+        const ledger = calculateCustomerLedger(group.bills);
+        return {
+            name: group.name,
+            phone: group.phone,
+            totalPurchase: ledger.totalPurchases,
+            totalPaid: ledger.totalPaid,
+            totalPending: ledger.totalDue,
+            billCount: ledger.billCount
+        };
+    });
+
     const query = (document.getElementById('consolidationSearchInput')?.value || '').trim().toLowerCase();
     if (query) {
         entries = entries.filter(e => e.name.toLowerCase().includes(query) || (e.phone && e.phone.toLowerCase().includes(query)));
@@ -1188,70 +988,65 @@ export function openCustomerDueSettlementModal(custName) {
 }
 
 export function openCustomerConsolidationCustomer(encodedName) {
-    const name = decodeURIComponent(encodedName || '').trim().toUpperCase();
+    const name = safeDecodeCustName(encodedName);
     selectedCustomerConsolidatedName = name;
     const title = document.getElementById('customerConsolidatedDetailTitle');
     const content = document.getElementById('customerConsolidatedDetailContent');
     if (!content) return;
     if (title) title.textContent = name + ' - Consolidated Report & Dues';
 
-    let purchaseCount = 0, total = 0, paid = 0, due = 0, credit = 0;
+    const rawCustRecords = [];
     const customerBills = [];
 
     (state.customers || []).forEach(c => {
         if (!c || isCustItemDeleted(c) || c.isCancelled || c.status === 'cancelled' || String(c.name || '').trim().toUpperCase() !== name) return;
-        const hasBill = Boolean(c.billNo || (Array.isArray(c.items) && c.items.length > 0) || Number(c.grandTotal || 0) > 0);
-        if (!hasBill) return;
-        const g = Number(c.grandTotal || 0);
-        const p = c.paidAmount !== undefined ? Number(c.paidAmount) : g;
-        const d = c.pendingAmount !== undefined ? Number(c.pendingAmount) : Math.max(0, g - p);
-        const cr = c.creditAmount !== undefined ? Number(c.creditAmount) : (c.excessRetainedAsCredit ? Number(c.excessAmount || 0) : 0);
-        purchaseCount += 1; total += g; paid += p; due += d; credit += cr;
+        const norm = normalizeBillRecord(c);
+        const hasBill = Boolean(c.billNo || norm.items.length > 0 || norm.grandTotal > 0);
+        if (!hasBill) {
+            if (norm.creditAmount > 0.001) rawCustRecords.push(c);
+            return;
+        }
+        rawCustRecords.push(c);
         customerBills.push({
             billNo: c.billNo || '—',
             date: c.date,
             createdAt: c.createdAt || c.timestamp || c.savedAt || 0,
-            grandTotal: g,
-            paidAmount: p,
-            pendingAmount: d,
-            creditAmount: cr,
-            items: c.items || [],
+            grandTotal: norm.grandTotal,
+            paidAmount: norm.paidAmount,
+            pendingAmount: norm.pendingAmount,
+            creditAmount: norm.creditAmount,
+            items: norm.items,
             id: c.id,
             isCosmetics: false
         });
     });
     (state.cosSales || []).forEach(s => {
         if (!s || isCustItemDeleted(s) || s.isCancelled || s.status === 'cancelled' || String(s.customer || '').trim().toUpperCase() !== name) return;
-        const n = normalizeCosSale(s);
-        const g = Number(n.grandTotal || 0);
-        const p = Number(n.paidAmount || 0);
-        const d = Number(n.pendingAmount || 0);
-        purchaseCount += 1; total += g; paid += p; due += d;
+        const norm = normalizeBillRecord(s);
+        rawCustRecords.push(s);
         customerBills.push({
             billNo: s.billNo || '—',
             date: s.date,
             createdAt: s.createdAt || s.timestamp || s.savedAt || 0,
-            grandTotal: g,
-            paidAmount: p,
-            pendingAmount: d,
-            creditAmount: 0,
-            items: s.items || [],
+            grandTotal: norm.grandTotal,
+            paidAmount: norm.paidAmount,
+            pendingAmount: norm.pendingAmount,
+            creditAmount: norm.creditAmount,
+            items: norm.items,
             id: s.id,
             isCosmetics: true
         });
     });
 
+    const ledger = calculateCustomerLedger(rawCustRecords);
+    const purchaseCount = customerBills.length;
+    const total = ledger.totalPurchases;
+    const paid = ledger.totalPaid;
+    const due = ledger.totalDue;
+    const credit = ledger.totalCredit;
+
     // Sort customer bills in strict descending order (Latest purchase first)
-    customerBills.sort((a, b) => {
-        const diffDate = (dateSortValue(b.date) || 0) - (dateSortValue(a.date) || 0);
-        if (diffDate !== 0) return diffDate;
-        const seqB = parseInt(String(b.billNo || '').replace(/\D/g, ''), 10) || 0;
-        const seqA = parseInt(String(a.billNo || '').replace(/\D/g, ''), 10) || 0;
-        if (seqB !== seqA) return seqB - seqA;
-        const timeB = Number(b.createdAt || 0);
-        const timeA = Number(a.createdAt || 0);
-        return timeB - timeA;
-    });
+    customerBills.sort((a, b) => compareBillsChronological(b, a));
 
     const phone = ((state.customers || []).find(c => c && !isCustItemDeleted(c) && String(c.name || '').trim().toUpperCase() === name && c.phone)?.phone) ||
         ((state.cosSales || []).find(s => s && !isCustItemDeleted(s) && String(s.customer || '').trim().toUpperCase() === name && s.phone)?.phone || '');
@@ -1426,244 +1221,108 @@ export function closeCustomerConsolidatedDetail() {
 }
 
 export function previewDueAllocation(encodedName) {
-    const name = decodeURIComponent(encodedName || '').trim().toUpperCase();
+    const name = safeDecodeCustName(encodedName);
     if (!name) return;
     const inputVal = document.getElementById('custDuePayAmount')?.value;
     const payAmt = parseFloat(inputVal) || 0;
 
-    const unpaidBills = [];
-    (state.customers || []).forEach(c => {
-        if (!c || isCustItemDeleted(c) || c.isCancelled || c.status === 'cancelled') return;
-        if (String(c.name || '').trim().toUpperCase() !== name) return;
-        const g = Number(c.grandTotal || 0);
-        const p = c.paidAmount !== undefined ? Number(c.paidAmount) : g;
-        const d = c.pendingAmount !== undefined ? Number(c.pendingAmount) : Math.max(0, g - p);
-        if (d > 0.001) {
-            unpaidBills.push({
-                id: c.id,
-                billNo: c.billNo || 'Bill',
-                date: c.date,
-                grandTotal: g,
-                paidAmount: p,
-                pendingAmount: d,
-                isCosmetics: false
-            });
-        }
+    const { bills: unpaidBills } = getCustomerTotalPendingDue(name);
+    const preview = previewPaymentAllocationFIFO({
+        payAmt,
+        unpaidBills: unpaidBills.map(b => b.record).filter(Boolean)
     });
 
-    (state.cosSales || []).forEach(s => {
-        if (!s || isCustItemDeleted(s) || s.isCancelled || s.status === 'cancelled') return;
-        if (String(s.customer || '').trim().toUpperCase() !== name) return;
-        const n = normalizeCosSale(s);
-        const g = Number(n.grandTotal || 0);
-        const p = Number(n.paidAmount || 0);
-        const d = Number(n.pendingAmount || 0);
-        if (d > 0.001) {
-            unpaidBills.push({
-                id: s.id,
-                billNo: s.billNo || 'Bill',
-                date: s.date,
-                grandTotal: g,
-                paidAmount: p,
-                pendingAmount: d,
-                isCosmetics: true
-            });
-        }
-    });
-
-    unpaidBills.sort((a, b) => dateSortValue(a.date) - dateSortValue(b.date));
-
-    const totalDue = unpaidBills.reduce((s, b) => s + b.pendingAmount, 0);
     const payingNowEl = document.getElementById('dueCalcPayingNow');
     const remainingLabelEl = document.getElementById('dueCalcRemainingLabel');
     const remainingValEl = document.getElementById('dueCalcRemainingVal');
     const confirmBtnText = document.getElementById('btnConfirmDueSettlementText');
 
-    if (payingNowEl) payingNowEl.textContent = '₹' + payAmt.toFixed(2);
+    if (payingNowEl) payingNowEl.textContent = '₹' + preview.payAmt.toFixed(2);
 
-    if (payAmt > totalDue) {
-        const excess = payAmt - totalDue;
+    if (preview.advanceCredit > 0) {
         if (remainingLabelEl) remainingLabelEl.textContent = 'മുൻകൂർ ക്രെഡിറ്റ് (ADVANCE CREDIT)';
         if (remainingValEl) {
-            remainingValEl.textContent = '+₹' + excess.toFixed(2);
+            remainingValEl.textContent = '+₹' + preview.advanceCredit.toFixed(2);
             remainingValEl.className = 'text-sky-400 font-mono text-sm font-black';
         }
     } else {
-        const remDue = Math.max(0, totalDue - payAmt);
         if (remainingLabelEl) remainingLabelEl.textContent = 'ബാക്കി കുടിശ്ശിക (REMAINING DUE)';
         if (remainingValEl) {
-            remainingValEl.textContent = '₹' + remDue.toFixed(2);
-            remainingValEl.className = (remDue > 0 ? 'text-rose-400' : 'text-emerald-400') + ' font-mono text-sm font-black';
+            remainingValEl.textContent = '₹' + preview.remainingDue.toFixed(2);
+            remainingValEl.className = (preview.remainingDue > 0 ? 'text-rose-400' : 'text-emerald-400') + ' font-mono text-sm font-black';
         }
     }
 
     if (confirmBtnText) {
-        confirmBtnText.textContent = payAmt > 0 ? `✅ Confirm & Settle ₹${payAmt.toFixed(2)}` : '✅ Confirm & Settle Payment';
+        confirmBtnText.textContent = preview.payAmt > 0 ? `✅ Confirm & Settle ₹${preview.payAmt.toFixed(2)}` : '✅ Confirm & Settle Payment';
     }
 
-    // Update individual bill badges
-    let remToAllocate = payAmt;
-    unpaidBills.forEach(b => {
+    // Update individual bill badges using unified allocation preview
+    unpaidBills.forEach((b, idx) => {
         const pillId = `billAllocPill_${b.isCosmetics ? 'cos_' : ''}${b.id || b.billNo}`;
         const pill = document.getElementById(pillId);
         if (!pill) return;
+        const alloc = preview.allocations[idx];
 
-        if (remToAllocate <= 0.001 || payAmt <= 0.001) {
+        if (!alloc || alloc.payPortion <= 0.001) {
             pill.className = 'hidden text-[9px] font-bold px-1.5 py-0.5 rounded';
             pill.textContent = '';
         } else {
-            const payPortion = Math.min(b.pendingAmount, remToAllocate);
-            const newBal = Math.max(0, b.pendingAmount - payPortion);
             pill.classList.remove('hidden');
-            if (newBal <= 0.001) {
+            if (alloc.cleared) {
                 pill.className = 'inline-block text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/50';
-                pill.textContent = `✅ Cleared (-₹${payPortion.toFixed(2)})`;
+                pill.textContent = `✅ Cleared (-₹${alloc.payPortion.toFixed(2)})`;
             } else {
                 pill.className = 'inline-block text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/50';
-                pill.textContent = `⏳ Paid -₹${payPortion.toFixed(2)} (Bal: ₹${newBal.toFixed(2)})`;
+                pill.textContent = `⏳ Paid -₹${alloc.payPortion.toFixed(2)} (Bal: ₹${alloc.remainingBalance.toFixed(2)})`;
             }
-            remToAllocate -= payPortion;
         }
     });
 }
 
-export function confirmCustomerDueSettlement(encodedName) {
-    const name = decodeURIComponent(encodedName || '').trim().toUpperCase();
-    if (!name) return;
-
-    const amtInput = document.getElementById('custDuePayAmount');
-    const payAmt = parseFloat(amtInput?.value);
-    if (!Number.isFinite(payAmt) || payAmt <= 0) {
-        alert("Please enter a valid payment amount greater than 0.");
-        amtInput?.focus();
-        return;
+export function settleCustomerDuesInState({
+    customerName,
+    payAmt,
+    payMode = 'Cash',
+    payDate = getTodayDateString(),
+    payNote = ''
+} = {}) {
+    const name = String(customerName || '').trim().toUpperCase();
+    if (!name || !Number.isFinite(Number(payAmt)) || Number(payAmt) <= 0) {
+        return { ok: false, reason: 'invalid_input' };
     }
+    const cleanPayAmt = round2(Number(payAmt));
 
-    const payMode = document.getElementById('custDuePayMode')?.value || 'Cash';
-    const payDate = document.getElementById('custDuePayDate')?.value || getTodayDateString();
-    const payNote = (document.getElementById('custDuePayNote')?.value || '').trim();
-
-    const unpaidBills = [];
-    (state.customers || []).forEach((c, idx) => {
-        if (!c || isCustItemDeleted(c) || c.isCancelled || c.status === 'cancelled') return;
-        if (String(c.name || '').trim().toUpperCase() !== name) return;
-        const g = Number(c.grandTotal || 0);
-        const p = c.paidAmount !== undefined ? Number(c.paidAmount) : g;
-        const d = c.pendingAmount !== undefined ? Number(c.pendingAmount) : Math.max(0, g - p);
-        if (d > 0.001) {
-            unpaidBills.push({
-                record: c,
-                index: idx,
-                billNo: c.billNo || 'Bill',
-                date: c.date,
-                grandTotal: g,
-                paidAmount: p,
-                pendingAmount: d,
-                isCosmetics: false
-            });
-        }
-    });
-
-    (state.cosSales || []).forEach((s, idx) => {
-        if (!s || isCustItemDeleted(s) || s.isCancelled || s.status === 'cancelled') return;
-        if (String(s.customer || '').trim().toUpperCase() !== name) return;
-        const n = normalizeCosSale(s);
-        const g = Number(n.grandTotal || 0);
-        const p = Number(n.paidAmount || 0);
-        const d = Number(n.pendingAmount || 0);
-        if (d > 0.001) {
-            unpaidBills.push({
-                record: s,
-                index: idx,
-                billNo: s.billNo || 'Bill',
-                date: s.date,
-                grandTotal: g,
-                paidAmount: p,
-                pendingAmount: d,
-                isCosmetics: true
-            });
-        }
-    });
-
+    const { totalPending: totalDueBefore, bills: unpaidBills } = getCustomerTotalPendingDue(name);
     if (unpaidBills.length === 0) {
-        alert(`No unpaid dues found for customer "${name}".`);
-        return;
+        return { ok: false, reason: 'no_unpaid_bills' };
     }
 
-    unpaidBills.sort((a, b) => dateSortValue(a.date) - dateSortValue(b.date));
-
-    const totalDueBefore = unpaidBills.reduce((s, b) => s + b.pendingAmount, 0);
-
-    let remainingToPay = payAmt;
-    const settledBillDetails = [];
-
-    unpaidBills.forEach(b => {
-        if (remainingToPay <= 0.001) return;
-        const payPortion = Math.min(b.pendingAmount, remainingToPay);
-        if (payPortion > 0) {
-            const rec = b.record;
-            const updatedPaid = Math.round(((Number(rec.paidAmount || 0)) + payPortion) * 100) / 100;
-            const totalVal = Number(rec.grandTotal !== undefined ? rec.grandTotal : (rec.total || 0));
-            const updatedPending = Math.max(0, Math.round((totalVal - updatedPaid) * 100) / 100);
-
-            rec.paidAmount = updatedPaid;
-            rec.pendingAmount = updatedPending;
-            const recPrevDueSettled = Number(rec.previousDueSettled || 0);
-            rec.totalReceived = Math.max(Number(rec.totalReceived || 0), updatedPaid + recPrevDueSettled);
-            rec.paid = updatedPaid;
-            rec.balance = updatedPending;
-            if (!Array.isArray(rec.paymentHistory)) rec.paymentHistory = [];
-            rec.paymentHistory.push({
-                id: generateUniqueRecordId('pay'),
-                date: payDate,
-                amount: payPortion,
-                paymentMode: payMode,
-                note: payNote ? payNote : 'Due settlement across multiple bills',
-                timestamp: Date.now()
-            });
-            rec.savedAt = Date.now();
-
-            settledBillDetails.push({
-                billNo: b.billNo,
-                date: b.date,
-                paidNow: payPortion,
-                remaining: updatedPending,
-                cleared: updatedPending <= 0.001,
-                isCosmetics: b.isCosmetics
-            });
-
-            remainingToPay -= payPortion;
-        }
+    const billMetaByRecord = new Map(unpaidBills.map(b => [b.record, b]));
+    const fifoResult = allocatePaymentFIFO({
+        excessCash: cleanPayAmt,
+        unpaidBills: unpaidBills.map(b => b.record),
+        settlingBillNo: '',
+        paymentDate: payDate,
+        paymentMode: payMode,
+        note: payNote ? payNote : 'Due settlement across multiple bills',
+        idGenerator: generateUniqueRecordId
     });
 
-    // Post-settlement sync: If older dues of this customer are now cleared,
-    // ensure any subsequent bill that recorded previousDue updates previousDueSettled and totalReceived
-    const allCustBillsForSync = [
-        ...(state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && c.billNo && String(c.name || '').trim().toUpperCase() === name).map(b => ({ record: b, isCos: false })),
-        ...(state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && s.billNo && String(s.customer || '').trim().toUpperCase() === name).map(s => ({ record: s, isCos: true }))
-    ].sort((a, b) => {
-        const dA = dateSortValue(a.record.date || a.record.createdAt || 0);
-        const dB = dateSortValue(b.record.date || b.record.createdAt || 0);
-        if (dA !== dB) return dA - dB;
-        const seqA = parseInt(String(a.record.billNo || '').replace(/\D/g, ''), 10) || 0;
-        const seqB = parseInt(String(b.record.billNo || '').replace(/\D/g, ''), 10) || 0;
-        return seqA - seqB;
+    const settledBillDetails = fifoResult.settledPayments.map(sp => {
+        const meta = unpaidBills.find(b => b.record.id === sp.billId && b.billNo === sp.billNo)
+            || unpaidBills.find(b => b.billNo === sp.billNo);
+        return {
+            billNo: sp.billNo || meta?.billNo || 'Bill',
+            date: sp.date || meta?.date || '',
+            paidNow: sp.paidNow,
+            remaining: sp.remaining,
+            cleared: sp.cleared,
+            isCosmetics: Boolean(meta?.isCosmetics)
+        };
     });
 
-    allCustBillsForSync.forEach(({ record: rec }, i) => {
-        const prevDue = Number(rec.previousDue || 0);
-        if (prevDue > 0) {
-            const olderBills = allCustBillsForSync.slice(0, i);
-            const olderPending = olderBills.reduce((sum, item) => sum + Math.max(0, Number(item.record.pendingAmount || 0)), 0);
-            if (olderPending <= 0.001) {
-                rec.previousDueSettled = prevDue;
-                rec.totalReceived = Math.max(Number(rec.totalReceived || 0), Number(rec.paidAmount || 0) + prevDue);
-                rec.savedAt = Date.now();
-            }
-        }
-    });
-
-    const excessCredit = remainingToPay > 0.001 ? Math.round(remainingToPay * 100) / 100 : 0;
+    const excessCredit = fifoResult.remainingExcess > 0.001 ? round2(fifoResult.remainingExcess) : 0;
     if (excessCredit > 0) {
         let profile = (state.customers || []).find(c => c && !c.billNo && String(c.name || '').trim().toUpperCase() === name);
         if (!profile) {
@@ -1683,13 +1342,64 @@ export function confirmCustomerDueSettlement(encodedName) {
             unmarkIdDeleted(profile.id);
             state.customers.push(profile);
         } else {
-            profile.creditAmount = Math.round(((Number(profile.creditAmount || 0)) + excessCredit) * 100) / 100;
+            profile.creditAmount = round2(Number(profile.creditAmount || 0) + excessCredit);
             profile.excessRetainedAsCredit = true;
             profile.savedAt = Date.now();
         }
     }
 
-    const remainingDueAfter = Math.max(0, Math.round((totalDueBefore - payAmt) * 100) / 100);
+    const remainingDueAfter = Math.max(0, round2(totalDueBefore - cleanPayAmt));
+    const customerPhone = unpaidBills[0]?.record?.phone || '';
+
+    return {
+        ok: true,
+        receiptData: {
+            receiptNo: 'RCP-' + Date.now().toString().slice(-6),
+            customerName: name,
+            customerPhone: customerPhone,
+            date: formatDateDDMMYYYY(payDate),
+            rawDate: payDate,
+            amountReceived: cleanPayAmt,
+            paymentMode: payMode,
+            note: payNote,
+            previousDue: totalDueBefore,
+            remainingDue: remainingDueAfter,
+            excessCredit: excessCredit,
+            settledBills: settledBillDetails
+        }
+    };
+}
+
+export function confirmCustomerDueSettlement(encodedName) {
+    const name = safeDecodeCustName(encodedName);
+    if (!name) return;
+
+    const amtInput = document.getElementById('custDuePayAmount');
+    const payAmt = parseFloat(amtInput?.value);
+    if (!Number.isFinite(payAmt) || payAmt <= 0) {
+        alert("Please enter a valid payment amount greater than 0.");
+        amtInput?.focus();
+        return;
+    }
+
+    const payMode = document.getElementById('custDuePayMode')?.value || 'Cash';
+    const payDate = document.getElementById('custDuePayDate')?.value || getTodayDateString();
+    const payNote = (document.getElementById('custDuePayNote')?.value || '').trim();
+
+    const res = settleCustomerDuesInState({
+        customerName: name,
+        payAmt,
+        payMode,
+        payDate,
+        payNote
+    });
+
+    if (!res.ok) {
+        if (res.reason === 'no_unpaid_bills') {
+            alert(`No unpaid dues found for customer "${name}".`);
+        }
+        return;
+    }
 
     // Save and sync
     saveLocalStateSafely();
@@ -1704,21 +1414,7 @@ export function confirmCustomerDueSettlement(encodedName) {
     if (typeof window.renderAccounts === 'function') window.renderAccounts();
     if (typeof window.renderSalesHistory === 'function') window.renderSalesHistory();
 
-    const customerPhone = unpaidBills[0]?.record?.phone || '';
-    lastDuePaymentReceiptData = {
-        receiptNo: 'RCP-' + Date.now().toString().slice(-6),
-        customerName: name,
-        customerPhone: customerPhone,
-        date: formatDateDDMMYYYY(payDate),
-        rawDate: payDate,
-        amountReceived: payAmt,
-        paymentMode: payMode,
-        note: payNote,
-        previousDue: totalDueBefore,
-        remainingDue: remainingDueAfter,
-        excessCredit: excessCredit,
-        settledBills: settledBillDetails
-    };
+    lastDuePaymentReceiptData = res.receiptData;
 
     // Re-render Customer modal to reflect updated balances
     openCustomerConsolidationCustomer(encodeURIComponent(name));
@@ -1923,67 +1619,55 @@ export function shareDuePaymentReceiptWhatsApp(receiptData) {
 export function shareSelectedCustomerConsolidatedDetail() {
     const name = String(selectedCustomerConsolidatedName || '').trim().toUpperCase();
     if (!name) return;
-    let purchaseCount = 0, total = 0, paid = 0, due = 0;
-    (state.customers || []).forEach(c => {
-        if (!c || isCustItemDeleted(c) || c.isCancelled || c.status === 'cancelled' || String(c.name || '').trim().toUpperCase() !== name) return;
-        const hasBill = Boolean(c.billNo || (Array.isArray(c.items) && c.items.length > 0) || Number(c.grandTotal || 0) > 0);
-        if (!hasBill) return;
-        const g = Number(c.grandTotal || 0);
-        const p = c.paidAmount !== undefined ? Number(c.paidAmount) : g;
-        const d = c.pendingAmount !== undefined ? Number(c.pendingAmount) : Math.max(0, g - p);
-        purchaseCount += 1; total += g; paid += p; due += d;
-    });
-    (state.cosSales || []).forEach(s => {
-        if (!s || isCustItemDeleted(s) || s.isCancelled || s.status === 'cancelled' || String(s.customer || '').trim().toUpperCase() !== name) return;
-        const n = normalizeCosSale(s);
-        purchaseCount += 1; total += Number(n.grandTotal || 0); paid += Number(n.paidAmount || 0); due += Number(n.pendingAmount || 0);
-    });
-    const msg = `*FIA CLEAN & CARE*\n*CUSTOMER CONSOLIDATED STATEMENT*\n\n*Customer:* ${name}\n\n*Total Purchases:* ${purchaseCount}\n*Total Purchase Amount:* ₹${total.toFixed(2)}\n*Total Paid:* ₹${paid.toFixed(2)}\n*Balance Due:* ₹${due.toFixed(2)}\n\n_Thank you for your business!_`;
+    const custBills = [
+        ...(state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && String(c.name || '').trim().toUpperCase() === name && (c.billNo || (Array.isArray(c.items) && c.items.length > 0) || Number(c.grandTotal || 0) > 0)),
+        ...(state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && String(s.customer || '').trim().toUpperCase() === name)
+    ];
+    const ledger = calculateCustomerLedger(custBills);
+    const msg = `*FIA CLEAN & CARE*\n*CUSTOMER CONSOLIDATED STATEMENT*\n\n*Customer:* ${name}\n\n*Total Purchases:* ${ledger.billCount}\n*Total Purchase Amount:* ₹${ledger.totalPurchases.toFixed(2)}\n*Total Paid:* ₹${ledger.totalPaid.toFixed(2)}\n*Balance Due:* ₹${ledger.totalDue.toFixed(2)}\n\n_Thank you for your business!_`;
     window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(msg)}`, '_blank');
 }
 
 
 export function viewCustomerProfile(name) {
     const upperTarget = String(name || '').trim().toUpperCase();
-    const cleanBills = (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && String(c.name || '').trim().toUpperCase() === upperTarget).map(c => ({
-        billNo: c.billNo || 'Bill',
-        date: c.date,
-        createdAt: c.createdAt || c.timestamp || c.savedAt || 0,
-        grandTotal: Number(c.grandTotal || 0),
-        paidAmount: Math.min(Number(c.grandTotal || 0), Number(c.paidAmount !== undefined ? c.paidAmount : (c.grandTotal || 0))),
-        pendingAmount: Math.max(0, Number(c.pendingAmount || 0)),
-        isCos: false,
-        phone: c.phone
-    }));
-    const cosBills = (state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && String(s.customer || '').trim().toUpperCase() === upperTarget).map(s => {
-        const norm = typeof normalizeCosSale === 'function' ? normalizeCosSale(s) : s;
-        const g = Number(norm.grandTotal || 0);
-        const p = Number(norm.paidAmount || 0);
+    const cleanRaw = (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && String(c.name || '').trim().toUpperCase() === upperTarget);
+    const cosRaw = (state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && String(s.customer || '').trim().toUpperCase() === upperTarget);
+
+    const cleanBills = cleanRaw.map(c => {
+        const norm = normalizeBillRecord(c);
+        return {
+            billNo: c.billNo || 'Bill',
+            date: c.date,
+            createdAt: c.createdAt || c.timestamp || c.savedAt || 0,
+            grandTotal: norm.grandTotal,
+            paidAmount: norm.paidAmount,
+            pendingAmount: norm.pendingAmount,
+            isCos: false,
+            phone: c.phone
+        };
+    });
+    const cosBills = cosRaw.map(s => {
+        const norm = normalizeBillRecord(s);
         return {
             billNo: s.billNo || 'COS-Bill',
             date: s.date,
             createdAt: s.createdAt || s.timestamp || s.savedAt || 0,
-            grandTotal: g,
-            paidAmount: p,
-            pendingAmount: Math.max(0, Number(norm.pendingAmount || 0)),
+            grandTotal: norm.grandTotal,
+            paidAmount: norm.paidAmount,
+            pendingAmount: norm.pendingAmount,
             isCos: true,
             phone: s.phone
         };
     });
 
-    const custBills = [...cleanBills, ...cosBills].sort((a, b) => {
-        const diffDate = (dateSortValue(b.date) || 0) - (dateSortValue(a.date) || 0);
-        if (diffDate !== 0) return diffDate;
-        const seqB = parseInt(String(b.billNo || '').replace(/\D/g, ''), 10) || 0;
-        const seqA = parseInt(String(a.billNo || '').replace(/\D/g, ''), 10) || 0;
-        if (seqB !== seqA) return seqB - seqA;
-        return Number(b.createdAt || 0) - Number(a.createdAt || 0);
-    });
+    const custBills = [...cleanBills, ...cosBills].sort((a, b) => compareBillsChronological(b, a));
+    const ledger = calculateCustomerLedger([...cleanRaw, ...cosRaw]);
 
     const phone = custBills.find(c => c.phone)?.phone || 'No mobile';
-    const totalPurchase = custBills.reduce((sum, c) => sum + Number(c.grandTotal || 0), 0);
-    const totalPaid = custBills.reduce((sum, c) => sum + Number(c.paidAmount || 0), 0);
-    const totalPending = custBills.reduce((sum, c) => sum + Number(c.pendingAmount || 0), 0);
+    const totalPurchase = ledger.totalPurchases;
+    const totalPaid = ledger.totalPaid;
+    const totalPending = ledger.totalDue;
     
     const html = `
         <div class="space-y-3 text-xs">

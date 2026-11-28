@@ -2,6 +2,8 @@
  * FIA CLEAN & CARE - Core Reactive State & Tombstone Engine
  */
 
+import { round2, normalizeBillRecord } from './accounting-engine.js';
+
 export const myFiaClientId = 'client_' + Date.now() + '_' + Math.random().toString(36).substring(2, 9);
 
 // Application Collections & State
@@ -529,89 +531,89 @@ export function normalizeCustomerRecords() {
 
     const dedupedProfiles = Array.from(profilesByName.values());
 
-    // 3. Sanitize bill pendingAmount, paidAmount and synchronize due settlements
-    billsList.forEach(c => {
-        if (!c || !c.billNo) return;
-        const gTotal = Number(c.grandTotal || 0);
+    // 3. Sanitize bill pendingAmount, paidAmount and synchronize due settlements via unified accounting engine
+    const sanitizeBillEntry = (rec) => {
+        if (!rec) return;
+        const norm = normalizeBillRecord(rec);
+        const gTotal = norm.grandTotal;
+        const collectibleTotal = norm.collectibleTotal;
 
         // If paymentHistory exists, calculate total subsequent settlements
-        const histSum = Array.isArray(c.paymentHistory)
-            ? c.paymentHistory.reduce((sum, p) => sum + (Number(p && p.amount) || 0), 0)
+        const histSum = Array.isArray(rec.paymentHistory)
+            ? round2(rec.paymentHistory.reduce((sum, p) => sum + (Number(p && p.amount) || 0), 0))
             : 0;
 
         if (histSum > 0 && gTotal > 0) {
-            const effectivePaid = Math.min(gTotal, Math.max(Number(c.paidAmount || 0), histSum));
-            if (c.paidAmount !== effectivePaid) {
-                c.paidAmount = effectivePaid;
+            const effectivePaid = Math.min(collectibleTotal, Math.max(norm.paidAmount, histSum));
+            if (rec.paidAmount !== effectivePaid) {
+                rec.paidAmount = effectivePaid;
                 modified = true;
             }
-            const effectivePending = Math.max(0, gTotal - effectivePaid);
-            if (c.pendingAmount !== effectivePending) {
-                c.pendingAmount = effectivePending;
+            const effectivePending = Math.max(0, round2(collectibleTotal - effectivePaid));
+            if (rec.pendingAmount !== effectivePending) {
+                rec.pendingAmount = effectivePending;
                 modified = true;
             }
         }
 
         if (gTotal > 0) {
-            if (c.pendingAmount !== undefined && Number(c.pendingAmount) > gTotal) {
-                c.pendingAmount = Math.max(0, gTotal - (Number(c.paidAmount) > 0 ? Number(c.paidAmount) : 0));
+            const currentPaid = Number(rec.paidAmount !== undefined ? rec.paidAmount : (rec.paid !== undefined ? rec.paid : norm.paidAmount));
+            const currentPending = rec.pendingAmount !== undefined ? Number(rec.pendingAmount) : (rec.balance !== undefined ? Number(rec.balance) : norm.pendingAmount);
+
+            if (currentPending > collectibleTotal) {
+                rec.pendingAmount = Math.max(0, round2(collectibleTotal - (currentPaid > 0 ? currentPaid : 0)));
                 modified = true;
             }
-            if (c.paidAmount !== undefined && Number(c.paidAmount) > gTotal) {
-                c.paidAmount = gTotal;
+            if (rec.paidAmount !== undefined && Number(rec.paidAmount) > collectibleTotal && norm.dueReturned > 0) {
+                rec.paidAmount = collectibleTotal;
+                modified = true;
+            } else if (rec.paidAmount !== undefined && Number(rec.paidAmount) > gTotal) {
+                rec.paidAmount = gTotal;
                 modified = true;
             }
-            if (c.pendingAmount !== undefined && Number(c.pendingAmount) <= 0.001) {
-                c.pendingAmount = 0;
-                if (c.paidAmount === undefined || Number(c.paidAmount) < gTotal) {
-                    c.paidAmount = gTotal;
+            if (rec.pendingAmount !== undefined && Number(rec.pendingAmount) <= 0.001) {
+                rec.pendingAmount = 0;
+                if (rec.paidAmount === undefined || Number(rec.paidAmount) < collectibleTotal) {
+                    rec.paidAmount = collectibleTotal;
+                    modified = true;
+                }
+            }
+            // Repair bills whose previousDueSettled/totalReceived was falsely inflated while bill still has pending due
+            if (Number(rec.pendingAmount || 0) > 0.001 && Number(rec.paidAmount || 0) < collectibleTotal - 0.001) {
+                if (Number(rec.previousDueSettled || 0) > 0.001) {
+                    rec.previousDueSettled = 0;
+                    modified = true;
+                }
+                if (rec.totalReceived !== undefined && Number(rec.totalReceived) > Number(rec.paidAmount || 0) + 0.01) {
+                    rec.totalReceived = Number(rec.paidAmount || 0);
                     modified = true;
                 }
             }
             // Keep totalReceived, paid and balance synchronized
-            const prevDueSettled = Number(c.previousDueSettled || 0);
-            const minExpectedTotalRec = Number(c.paidAmount || 0) + prevDueSettled;
-            if (minExpectedTotalRec > 0 && (c.totalReceived === undefined || Number(c.totalReceived) < minExpectedTotalRec)) {
-                c.totalReceived = minExpectedTotalRec;
+            const prevDueSettled = Number(rec.previousDueSettled || 0);
+            const finalPaid = Number(rec.paidAmount !== undefined ? rec.paidAmount : currentPaid);
+            const finalPending = Number(rec.pendingAmount !== undefined ? rec.pendingAmount : currentPending);
+            const minExpectedTotalRec = round2(finalPaid + prevDueSettled);
+            if (minExpectedTotalRec > 0 && (rec.totalReceived === undefined || Number(rec.totalReceived) < minExpectedTotalRec)) {
+                rec.totalReceived = minExpectedTotalRec;
                 modified = true;
             }
-            if (c.paid !== c.paidAmount) {
-                c.paid = c.paidAmount;
+            if (rec.paid !== finalPaid) {
+                rec.paid = finalPaid;
             }
-            if (c.balance !== c.pendingAmount) {
-                c.balance = c.pendingAmount;
+            if (rec.balance !== finalPending) {
+                rec.balance = finalPending;
             }
         }
+    };
+
+    billsList.forEach(c => {
+        if (!c || !c.billNo) return;
+        sanitizeBillEntry(c);
     });
 
     if (Array.isArray(state.cosSales)) {
-        state.cosSales.forEach(s => {
-            if (!s) return;
-            const norm = typeof normalizeCosSale === 'function' ? normalizeCosSale(s) : s;
-            const gTotal = Number(norm.grandTotal !== undefined ? norm.grandTotal : (s.grandTotal || s.total || 0));
-            const histSum = Array.isArray(s.paymentHistory)
-                ? s.paymentHistory.reduce((sum, p) => sum + (Number(p && p.amount) || 0), 0)
-                : 0;
-            if (histSum > 0 && gTotal > 0) {
-                const effectivePaid = Math.min(gTotal, Math.max(Number(s.paidAmount || s.paid || 0), histSum));
-                s.paidAmount = effectivePaid;
-                s.paid = effectivePaid;
-                s.pendingAmount = Math.max(0, gTotal - effectivePaid);
-                s.balance = s.pendingAmount;
-                s.totalReceived = Math.max(Number(s.totalReceived || 0), effectivePaid);
-                modified = true;
-            }
-            if (s.pendingAmount !== undefined && Number(s.pendingAmount) <= 0.001) {
-                s.pendingAmount = 0;
-                s.balance = 0;
-                if (Number(s.paidAmount || s.paid || 0) < gTotal) {
-                    s.paidAmount = gTotal;
-                    s.paid = gTotal;
-                    s.totalReceived = gTotal;
-                    modified = true;
-                }
-            }
-        });
+        state.cosSales.forEach(s => sanitizeBillEntry(s));
     }
 
     if (dedupedProfiles.length + billsList.length !== state.customers.length || modified) {

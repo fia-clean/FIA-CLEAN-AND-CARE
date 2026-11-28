@@ -23,6 +23,157 @@ export function round2(val) {
 }
 
 /**
+ * Convert any supported date value into a comparable UTC epoch timestamp (ms) for deterministic sorting.
+ * @param {string|number|Date} dateVal
+ * @returns {number}
+ */
+export function normalizeDateSortKey(dateVal) {
+    if (!dateVal) return 0;
+    if (dateVal instanceof Date) {
+        const ms = dateVal.getTime();
+        return Number.isFinite(ms) ? ms : 0;
+    }
+    if (typeof dateVal === 'number' || /^\d{9,15}$/.test(String(dateVal).trim())) {
+        const num = Number(dateVal);
+        return num < 1e11 ? num * 1000 : num;
+    }
+    const str = String(dateVal).trim();
+    if (!str) return 0;
+    const iso = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    if (iso) {
+        const ms = Date.UTC(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3]));
+        return Number.isFinite(ms) ? ms : 0;
+    }
+    const dmy = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+    if (dmy) {
+        const ms = Date.UTC(Number(dmy[3]), Number(dmy[2]) - 1, Number(dmy[1]));
+        return Number.isFinite(ms) ? ms : 0;
+    }
+    const parsed = Date.parse(str);
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Deterministic chronological ascending comparator for bills (oldest first).
+ * Used uniformly by FIFO settlement, preview allocation, and ledger reconciliation.
+ */
+export function compareBillsChronological(a, b) {
+    const recA = a?.record || a || {};
+    const recB = b?.record || b || {};
+    const dA = normalizeDateSortKey(recA.date || recA.createdAt || recA.savedAt || 0);
+    const dB = normalizeDateSortKey(recB.date || recB.createdAt || recB.savedAt || 0);
+    if (dA !== dB) return dA - dB;
+    const seqA = parseInt(String(recA.billNo || '').replace(/\D/g, ''), 10) || 0;
+    const seqB = parseInt(String(recB.billNo || '').replace(/\D/g, ''), 10) || 0;
+    if (seqA !== seqB) return seqA - seqB;
+    const tA = Number(recA.createdAt || recA.timestamp || recA.savedAt || 0);
+    const tB = Number(recB.createdAt || recB.timestamp || recB.savedAt || 0);
+    return tA - tB;
+}
+
+/**
+ * Canonical read-only normalizer for any Cleaning, Combined, or Cosmetics bill record.
+ * Ensures every UI screen, report, and settlement engine reads identical financial values.
+ * @param {Object} bill
+ * @returns {Object} Normalized financial breakdown
+ */
+export function normalizeBillRecord(bill) {
+    if (!bill || typeof bill !== 'object') {
+        return {
+            customer: 'Walk-in',
+            grandTotal: 0,
+            dueReturned: 0,
+            collectibleTotal: 0,
+            paidAmount: 0,
+            pendingAmount: 0,
+            creditAmount: 0,
+            excessAmount: 0,
+            previousDue: 0,
+            previousDueSettled: 0,
+            totalReceived: 0
+        };
+    }
+
+    const safeItems = Array.isArray(bill.items)
+        ? bill.items
+        : (bill.items && typeof bill.items === 'object' ? Object.values(bill.items) : []);
+    const itemsTotal = round2(safeItems.reduce((sum, item) => sum + Number(item?.total || 0), 0));
+
+    const grandTotal = round2(
+        bill.grandTotal !== undefined ? Number(bill.grandTotal)
+            : (bill.netTotal !== undefined ? Number(bill.netTotal)
+                : (bill.total !== undefined ? Number(bill.total) : itemsTotal))
+    );
+
+    const dueReturned = round2(
+        Array.isArray(bill.returns)
+            ? bill.returns.reduce((sum, r) => sum + (r && r.refundType === 'due' ? (Number(r.returnAmount || r.amount) || 0) : 0), 0)
+            : 0
+    );
+
+    const collectibleTotal = round2(Math.max(0, grandTotal - dueReturned));
+
+    const rawPaid = bill.paidAmount !== undefined ? Number(bill.paidAmount)
+        : (bill.paid !== undefined ? Number(bill.paid) : undefined);
+    const rawPending = bill.pendingAmount !== undefined ? Number(bill.pendingAmount)
+        : (bill.balance !== undefined ? Number(bill.balance) : undefined);
+
+    let paidAmount;
+    let pendingAmount;
+
+    if (rawPending !== undefined && Number.isFinite(rawPending)) {
+        pendingAmount = round2(Math.max(0, rawPending));
+        paidAmount = (rawPaid !== undefined && Number.isFinite(rawPaid))
+            ? round2(Math.max(0, rawPaid))
+            : round2(Math.max(0, collectibleTotal - pendingAmount));
+    } else if (rawPaid !== undefined && Number.isFinite(rawPaid)) {
+        paidAmount = round2(Math.max(0, rawPaid));
+        pendingAmount = round2(Math.max(0, collectibleTotal - paidAmount));
+    } else {
+        paidAmount = collectibleTotal;
+        pendingAmount = 0;
+    }
+
+    const creditAmount = round2(
+        bill.creditAmount !== undefined
+            ? Math.max(0, Number(bill.creditAmount) || 0)
+            : (bill.excessRetainedAsCredit ? Math.max(0, Number(bill.excessAmount || 0)) : 0)
+    );
+    const excessAmount = round2(
+        bill.excessAmount !== undefined
+            ? Math.max(0, Number(bill.excessAmount) || 0)
+            : Math.max(0, paidAmount - grandTotal)
+    );
+    const previousDue = round2(Math.max(0, Number(bill.previousDue || 0)));
+    const previousDueSettled = round2(Math.max(0, Number(bill.previousDueSettled || 0)));
+    const totalReceived = round2(
+        bill.totalReceived !== undefined
+            ? Math.max(0, Number(bill.totalReceived) || 0)
+            : round2(paidAmount + previousDueSettled)
+    );
+
+    return {
+        customer: bill.name || bill.customer || bill.customerName || 'Walk-in',
+        phone: bill.phone || '',
+        date: bill.date || '',
+        billNo: bill.billNo || '',
+        saleType: bill.saleType || 'Retail',
+        paymentMode: bill.paymentMode || 'Cash',
+        items: safeItems,
+        grandTotal,
+        dueReturned,
+        collectibleTotal,
+        paidAmount,
+        pendingAmount,
+        creditAmount,
+        excessAmount,
+        previousDue,
+        previousDueSettled,
+        totalReceived
+    };
+}
+
+/**
  * Calculate totals for a single invoice/bill.
  * 
  * @param {Object} params
@@ -115,45 +266,66 @@ export function allocatePaymentFIFO({
     unpaidBills = [],
     settlingBillNo = '',
     paymentDate = '',
-    paymentMode = 'Cash'
+    paymentMode = 'Cash',
+    note = '',
+    idGenerator = null
 } = {}) {
     let remainingCash = round2(Math.max(0, excessCash));
     let duesSettled = 0;
     const settledPayments = [];
 
-    // Sort bills ascending by date (oldest first)
-    const sortedBills = [...unpaidBills].sort((a, b) => {
-        const dateA = String(a?.date || '');
-        const dateB = String(b?.date || '');
-        return dateA.localeCompare(dateB);
-    });
+    // Sort bills strictly ascending (oldest date -> billNo -> timestamp)
+    const sortedBills = [...unpaidBills].sort(compareBillsChronological);
+    const resolvedNote = note || (settlingBillNo ? `Settled via Bill #${settlingBillNo}` : 'Direct Due Settlement');
 
     sortedBills.forEach(bill => {
         if (!bill || remainingCash <= 0.001) return;
-        const currentDue = round2(Number(bill.pendingAmount || 0));
+        const norm = normalizeBillRecord(bill);
+        const currentDue = norm.pendingAmount;
         if (currentDue <= 0.001) return;
 
         const payPortion = round2(Math.min(currentDue, remainingCash));
-        bill.pendingAmount = round2(Math.max(0, currentDue - payPortion));
-        bill.paidAmount = round2((Number(bill.paidAmount || 0)) + payPortion);
-        bill.totalReceived = Math.max(Number(bill.totalReceived || 0), bill.paidAmount);
-        bill.paid = bill.paidAmount;
-        bill.balance = bill.pendingAmount;
+        const newPending = round2(Math.max(0, currentDue - payPortion));
+        const newPaid = round2(norm.paidAmount + payPortion);
+
+        bill.pendingAmount = newPending;
+        bill.paidAmount = newPaid;
+        const selfCovered = newPending <= 0.001 || newPaid >= norm.collectibleTotal - 0.001;
+        if (!selfCovered && Number(bill.previousDueSettled || 0) > 0.001) {
+            bill.previousDueSettled = 0;
+        }
+        const prevDueSettled = selfCovered ? Number(bill.previousDueSettled || 0) : 0;
+        bill.totalReceived = selfCovered
+            ? Math.max(Number(bill.totalReceived || 0), round2(newPaid + prevDueSettled))
+            : newPaid;
+        bill.paid = newPaid;
+        bill.balance = newPending;
+        bill.savedAt = Date.now();
 
         if (!Array.isArray(bill.paymentHistory)) {
             bill.paymentHistory = [];
         }
 
         const paymentRecord = {
-            id: `pay_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+            id: typeof idGenerator === 'function'
+                ? idGenerator('pay')
+                : `pay_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
             date: paymentDate,
             amount: payPortion,
             paymentMode,
-            note: settlingBillNo ? `Settled via Bill #${settlingBillNo}` : 'Direct Due Settlement',
+            note: resolvedNote,
             timestamp: Date.now()
         };
         bill.paymentHistory.push(paymentRecord);
-        settledPayments.push({ billId: bill.id, billNo: bill.billNo, payment: paymentRecord });
+        settledPayments.push({
+            billId: bill.id,
+            billNo: bill.billNo,
+            date: bill.date,
+            paidNow: payPortion,
+            remaining: newPending,
+            cleared: newPending <= 0.001,
+            payment: paymentRecord
+        });
 
         remainingCash = round2(remainingCash - payPortion);
         duesSettled = round2(duesSettled + payPortion);
@@ -164,6 +336,53 @@ export function allocatePaymentFIFO({
         duesSettled,
         remainingExcess: remainingCash,
         settledPayments
+    };
+}
+
+/**
+ * Dry-run FIFO allocation preview (zero mutation) using the exact same rules as allocatePaymentFIFO.
+ * @param {Object} params
+ * @param {number} params.payAmt
+ * @param {Array} params.unpaidBills
+ * @returns {Object} Allocation preview per bill + totals
+ */
+export function previewPaymentAllocationFIFO({ payAmt = 0, unpaidBills = [] } = {}) {
+    const sorted = [...unpaidBills].sort(compareBillsChronological);
+    const cleanPayAmt = round2(Math.max(0, Number(payAmt) || 0));
+    const totalDue = round2(sorted.reduce((sum, b) => sum + normalizeBillRecord(b).pendingAmount, 0));
+
+    let remToAllocate = cleanPayAmt;
+    const allocations = sorted.map(b => {
+        const norm = normalizeBillRecord(b);
+        if (remToAllocate <= 0.001 || cleanPayAmt <= 0.001 || norm.pendingAmount <= 0.001) {
+            return {
+                bill: b,
+                billNo: norm.billNo,
+                pendingBefore: norm.pendingAmount,
+                payPortion: 0,
+                remainingBalance: norm.pendingAmount,
+                cleared: false
+            };
+        }
+        const payPortion = round2(Math.min(norm.pendingAmount, remToAllocate));
+        const remainingBalance = round2(Math.max(0, norm.pendingAmount - payPortion));
+        remToAllocate = round2(Math.max(0, remToAllocate - payPortion));
+        return {
+            bill: b,
+            billNo: norm.billNo,
+            pendingBefore: norm.pendingAmount,
+            payPortion,
+            remainingBalance,
+            cleared: remainingBalance <= 0.001
+        };
+    });
+
+    return {
+        totalDue,
+        payAmt: cleanPayAmt,
+        remainingDue: Math.max(0, round2(totalDue - cleanPayAmt)),
+        advanceCredit: cleanPayAmt > totalDue ? round2(cleanPayAmt - totalDue) : 0,
+        allocations
     };
 }
 
@@ -280,23 +499,111 @@ export function calculateCustomerLedger(customerBills = []) {
     let totalPurchases = 0;
     let totalPaid = 0;
     let totalDue = 0;
+    let totalCredit = 0;
+    let activeBillCount = 0;
 
     (customerBills || []).forEach(b => {
         if (!b || b._deleted || b.isCancelled || b.status === 'cancelled') return;
-        const grandTotal = round2(Number(b.grandTotal !== undefined ? b.grandTotal : (b.total || 0)));
-        const paid = round2(Number(b.paidAmount !== undefined ? b.paidAmount : (b.paid || 0)));
-        const due = round2(Math.max(0, Number(b.pendingAmount !== undefined ? b.pendingAmount : (b.balance || 0))));
-
-        totalPurchases = round2(totalPurchases + grandTotal);
-        totalPaid = round2(totalPaid + paid);
-        totalDue = round2(totalDue + due);
+        const norm = normalizeBillRecord(b);
+        totalPurchases = round2(totalPurchases + norm.grandTotal);
+        totalPaid = round2(totalPaid + norm.paidAmount);
+        totalDue = round2(totalDue + norm.pendingAmount);
+        totalCredit = round2(totalCredit + norm.creditAmount);
+        if (b.billNo || norm.items.length > 0 || norm.grandTotal > 0) {
+            activeBillCount += 1;
+        }
     });
 
     return {
         totalPurchases,
         totalPaid,
         totalDue,
-        billCount: customerBills.length,
+        totalCredit,
+        billCount: activeBillCount,
         isCleared: totalDue <= 0.001
+    };
+}
+
+/**
+ * Compute unified pending due & advance credit summary across both Cleaning/Combined (`customers`)
+ * and Cosmetics (`cosSales`) collections.
+ * @param {Object} params
+ * @param {Array} params.customers
+ * @param {Array} params.cosSales
+ * @param {string} [params.customerName=''] If provided, filters to that customer (case-insensitive)
+ * @param {string|number|null} [params.excludeBillId=null] Optional bill id/billNo to exclude
+ * @param {Function|null} [params.isDeletedFn=null] Optional tombstone check function
+ * @returns {Object} Unified pending & credit summary
+ */
+export function computeCustomerPendingSummary({
+    customers = [],
+    cosSales = [],
+    customerName = '',
+    excludeBillId = null,
+    isDeletedFn = null
+} = {}) {
+    const cleanTarget = String(customerName || '').trim().toUpperCase();
+    let totalPending = 0;
+    let totalCredit = 0;
+    const unpaidBills = [];
+    const creditBills = [];
+
+    const scanList = (list, isCosmetics) => {
+        (list || []).forEach((rec, idx) => {
+            if (!rec || rec._deleted || rec.isCancelled || rec.status === 'cancelled') return;
+            if (typeof isDeletedFn === 'function' && isDeletedFn(rec)) return;
+            if (excludeBillId !== null && excludeBillId !== undefined) {
+                if (String(rec.id) === String(excludeBillId) || String(rec.billNo) === String(excludeBillId) || (!isCosmetics && idx === excludeBillId)) {
+                    return;
+                }
+            }
+            const norm = normalizeBillRecord(rec);
+            const recName = String(isCosmetics ? (rec.customer || norm.customer) : (rec.name || norm.customer)).trim().toUpperCase();
+            if (cleanTarget && recName !== cleanTarget) return;
+
+            if (norm.pendingAmount > 0.001) {
+                totalPending = round2(totalPending + norm.pendingAmount);
+                unpaidBills.push({
+                    record: rec,
+                    billNo: norm.billNo || 'Bill',
+                    date: norm.date,
+                    createdAt: rec.createdAt || rec.timestamp || rec.savedAt || 0,
+                    grandTotal: norm.grandTotal,
+                    paidAmount: norm.paidAmount,
+                    pendingAmount: norm.pendingAmount,
+                    id: rec.id,
+                    index: idx,
+                    isCosmetics
+                });
+            }
+            if (norm.creditAmount > 0.001) {
+                totalCredit = round2(totalCredit + norm.creditAmount);
+                creditBills.push({
+                    record: rec,
+                    billNo: norm.billNo || 'Bill',
+                    date: norm.date,
+                    grandTotal: norm.grandTotal,
+                    paidAmount: norm.paidAmount,
+                    creditAmount: norm.creditAmount,
+                    id: rec.id,
+                    index: idx,
+                    isCosmetics
+                });
+            }
+        });
+    };
+
+    scanList(customers, false);
+    scanList(cosSales, true);
+
+    unpaidBills.sort(compareBillsChronological);
+
+    return {
+        totalPending,
+        billCount: unpaidBills.length,
+        bills: unpaidBills,
+        totalCredit,
+        creditBillCount: creditBills.length,
+        creditBills
     };
 }

@@ -12,7 +12,7 @@ import {
     isCustItemDeleted,
     isItemDeleted
 } from '../core/state.js';
-import { round2, calculateDayBookSummary } from '../core/accounting-engine.js';
+import { round2, calculateDayBookSummary, normalizeBillRecord, compareBillsChronological, computeCustomerPendingSummary } from '../core/accounting-engine.js';
 
 export function pushDashboardModalState(modalName) {
     if (state.isLoggedIn && (!history.state || history.state.modal !== modalName)) {
@@ -239,49 +239,28 @@ export function renderDueAmountList() {
     }
 
     // Helper: Sort bills in strict descending order (Latest purchase first)
-    const compareBillsDescending = (a, b) => {
-        const diffDate = (dateSortValue(b && b.date) || 0) - (dateSortValue(a && a.date) || 0);
-        if (diffDate !== 0) return diffDate;
-        const seqB = parseInt(String(b && b.billNo || '').replace(/\D/g, ''), 10) || 0;
-        const seqA = parseInt(String(a && a.billNo || '').replace(/\D/g, ''), 10) || 0;
-        if (seqB !== seqA) return seqB - seqA;
-        const timeB = Number((b && (b.createdAt || b.timestamp || b.savedAt)) || 0);
-        const timeA = Number((a && (a.createdAt || a.timestamp || a.savedAt)) || 0);
-        return timeB - timeA;
-    };
+    const compareBillsDescending = (a, b) => compareBillsChronological(b, a);
 
-    // 1. Collect all Cleaning bills with pending dues
-    const cleanDueRows = (state.customers || []).map((c, index) => ({
-        c,
-        index,
-        isCos: false,
-        due: Math.max(0, Number(c && c.pendingAmount || 0))
-    })).filter(row => row.c && row.due > 0.001 && !row.c.isCancelled && row.c.status !== 'cancelled' && !isCustItemDeleted(row.c));
+    // 1. Collect all Cleaning & Cosmetics bills with pending dues via unified engine
+    const { bills: unifiedUnpaid, totalPending: totalDue } = computeCustomerPendingSummary({
+        customers: state.customers,
+        cosSales: state.cosSales,
+        isDeletedFn: isCustItemDeleted
+    });
 
-    // 2. Collect all Cosmetic bills with pending dues
-    const cosDueRows = (state.cosSales || []).map((s, index) => {
-        const norm = typeof normalizeCosSale === 'function' ? normalizeCosSale(s) : s;
-        const gTotal = Number(norm.grandTotal !== undefined ? norm.grandTotal : (s.grandTotal || s.total || 0));
-        const paid = Number(norm.paidAmount !== undefined ? norm.paidAmount : (s.paidAmount || s.paid || 0));
-        const pending = Number(norm.pendingAmount !== undefined ? norm.pendingAmount : Math.max(0, gTotal - paid));
-        return {
-            c: {
-                ...s,
-                name: s.customer || norm.customer || 'Cosmetics Customer',
-                grandTotal: gTotal,
-                paidAmount: paid,
-                pendingAmount: pending
-            },
-            index,
-            isCos: true,
-            due: Math.max(0, pending)
-        };
-    }).filter(row => row.c && row.due > 0.001 && !row.c.isCancelled && row.c.status !== 'cancelled' && !isCustItemDeleted(row.c));
+    const dueRows = unifiedUnpaid.map(item => ({
+        c: item.isCosmetics ? {
+            ...item.record,
+            name: item.record.customer || item.record.name || 'Cosmetics Customer',
+            grandTotal: item.grandTotal,
+            paidAmount: item.paidAmount,
+            pendingAmount: item.pendingAmount
+        } : item.record,
+        index: item.index,
+        isCos: item.isCosmetics,
+        due: item.pendingAmount
+    })).sort((a, b) => compareBillsDescending(a.c, b.c));
 
-    // Combine and sort by newest purchase first
-    const dueRows = [...cleanDueRows, ...cosDueRows].sort((a, b) => compareBillsDescending(a.c, b.c));
-
-    const totalDue = dueRows.reduce((sum, row) => sum + row.due, 0);
     if (totalEl) totalEl.textContent = 'Total Due: ' + money(totalDue);
     if (!dueRows.length) {
         container.innerHTML = '<div class="text-center text-slate-500 text-xs py-8">No pending due amounts.</div>';
@@ -536,7 +515,11 @@ export function updateDashboard() {
     const mainLowCount = document.getElementById('dashLowStockMainCount');
     const dateEl = document.getElementById('dashboardDate');
     
-    const totalDue = (state.customers || []).reduce((sum, c) => (c && !c.isCancelled && c.status !== 'cancelled' && !c._deleted && !isCustItemDeleted(c)) ? sum + Math.max(0, Number(c.pendingAmount || 0)) : sum, 0);
+    const { totalPending: totalDue } = computeCustomerPendingSummary({
+        customers: state.customers,
+        cosSales: state.cosSales,
+        isDeletedFn: isCustItemDeleted
+    });
     const mainLow = (state.products || []).filter(p => Number(p.stock || 0) <= 5);
     const cosLow = (state.cosProducts || []).filter(p => Number(p.stock || 0) <= 5);
     const today = getTodayDateString();

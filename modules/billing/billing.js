@@ -14,7 +14,7 @@ import {
 } from '../core/state.js';
 import { round2, calculateBillTotals, allocatePaymentFIFO } from '../core/accounting-engine.js';
 import { syncToFirebase } from '../core/db.js';
-import { previewBill, previewCosSaleBill, sortBillItemsAlphabetically, getCleanInvoiceProductName, formatInvoiceItemQty } from './invoice-preview.js?v=51.2.26';
+import { previewBill, previewCosSaleBill, sortBillItemsAlphabetically, getCleanInvoiceProductName, formatInvoiceItemQty } from './invoice-preview.js';
 import { normalizeCosSale } from './billing-history.js';
 import { renderCustomers, renderCustomerConsolidationReport, getCustomerTotalPendingDue } from '../customers/customer.js';
 
@@ -1536,7 +1536,7 @@ export function checkCustomerDueOnNameChange() {
 export function openCustomerDueSettlementModal(name) {
     const target = (name || document.getElementById('custName')?.value || '').trim().toUpperCase();
     if (target && typeof window.openCustomerConsolidationCustomer === 'function') {
-        window.openCustomerConsolidationCustomer(target);
+        window.openCustomerConsolidationCustomer(encodeURIComponent(target));
     } else {
         alert('Please enter or select a customer name.');
     }
@@ -1545,7 +1545,7 @@ export function openCustomerDueSettlementModal(name) {
 export function viewCustomerDuesFromBilling() {
     const name = (document.getElementById('custName')?.value || '').trim().toUpperCase();
     if (name && typeof window.openCustomerConsolidationCustomer === 'function') {
-        window.openCustomerConsolidationCustomer(name);
+        window.openCustomerConsolidationCustomer(encodeURIComponent(name));
     }
 }
 
@@ -1686,10 +1686,14 @@ export function saveCustomer(e) {
                             if (p && p.note && (p.note.includes(`via Bill #${targetBillNo}`) || (oldBill.id && p.note.includes(`via Bill #${oldBill.id}`)))) {
                                 const remAmt = Number(p.amount || 0);
                                 other.paymentHistory.splice(pIdx, 1);
-                                other.pendingAmount = Math.round(((Number(other.pendingAmount || 0)) + remAmt) * 100) / 100;
-                                other.paidAmount = Math.max(0, Math.round(((Number(other.paidAmount || 0)) - remAmt) * 100) / 100);
+                                other.pendingAmount = round2((Number(other.pendingAmount || 0)) + remAmt);
+                                other.paidAmount = Math.max(0, round2((Number(other.paidAmount || 0)) - remAmt));
                                 other.paid = other.paidAmount;
                                 other.balance = other.pendingAmount;
+                                other.totalReceived = Math.max(
+                                    round2(other.paidAmount + Number(other.previousDueSettled || 0)),
+                                    Math.max(0, round2((Number(other.totalReceived || 0)) - remAmt))
+                                );
                                 other.savedAt = Date.now();
                             }
                         }
@@ -1810,64 +1814,27 @@ export function saveCustomer(e) {
         const pendingAmount = billCalc.pendingDue;
         let excessCash = billCalc.excessCash;
         let duesSettled = 0;
+        const paymentMode = document.getElementById('billPaymentMode')?.value || 'Cash';
 
-        // If customer paid extra beyond current bill, apply to previous unpaid bills (FIFO oldest first across Cleaning & Cosmetics):
+        // If customer paid extra beyond current bill, apply to previous unpaid bills via unified FIFO engine:
         if (excessCash > 0.001) {
-            const cleanCustName = name.toUpperCase();
-            const eligibleBills = [];
-
-            (state.customers || []).forEach(c => {
-                if (!c || isCustItemDeleted(c) || c.isCancelled || c.status === 'cancelled') return;
-                if (String(c.name || '').trim().toUpperCase() !== cleanCustName) return;
-                if (index >= 0 && (c.id === billId || c.billNo === billNo)) return;
-                const cDue = Number(c.pendingAmount || 0);
-                if (cDue > 0.001) {
-                    eligibleBills.push({ record: c, due: cDue, date: c.date, isCos: false });
-                }
+            const { bills: eligibleBills } = getCustomerTotalPendingDue(name, index >= 0 ? (billId || billNo) : null);
+            const fifoResult = allocatePaymentFIFO({
+                excessCash,
+                unpaidBills: eligibleBills.map(b => b.record).filter(Boolean),
+                settlingBillNo: billNo,
+                paymentDate: getTodayDateString(),
+                paymentMode,
+                idGenerator: generateUniqueRecordId
             });
-
-            (state.cosSales || []).forEach(s => {
-                if (!s || isCustItemDeleted(s) || s.isCancelled || s.status === 'cancelled') return;
-                const norm = typeof normalizeCosSale === 'function' ? normalizeCosSale(s) : s;
-                if (String(s.customer || norm.customer || '').trim().toUpperCase() !== cleanCustName) return;
-                const sDue = Number(norm.pendingAmount || 0);
-                if (sDue > 0.001) {
-                    eligibleBills.push({ record: s, due: sDue, date: s.date, isCos: true });
-                }
-            });
-
-            eligibleBills.sort((a, b) => (dateSortValue(a.date) || 0) - (dateSortValue(b.date) || 0));
-
-            eligibleBills.forEach(item => {
-                if (excessCash <= 0.001) return;
-                const c = item.record;
-                const payPortion = Math.min(item.due, excessCash);
-                c.pendingAmount = Math.max(0, Math.round((item.due - payPortion) * 100) / 100);
-                c.paidAmount = Math.round(((Number(c.paidAmount || 0)) + payPortion) * 100) / 100;
-                c.totalReceived = Math.max(Number(c.totalReceived || 0), c.paidAmount);
-                c.paid = c.paidAmount;
-                c.balance = c.pendingAmount;
-                if (!Array.isArray(c.paymentHistory)) c.paymentHistory = [];
-                c.paymentHistory.push({
-                    id: generateUniqueRecordId('pay'),
-                    date: getTodayDateString(),
-                    amount: payPortion,
-                    paymentMode: document.getElementById('billPaymentMode')?.value || 'Cash',
-                    note: `Settled via Bill #${billNo}`,
-                    timestamp: Date.now()
-                });
-                c.savedAt = Date.now();
-                excessCash = Math.max(0, Math.round((excessCash - payPortion) * 100) / 100);
-                duesSettled += payPortion;
-            });
+            excessCash = fifoResult.remainingExcess;
+            duesSettled = fifoResult.duesSettled;
         }
 
         const remainingExcess = Math.max(0, excessCash);
         const keepAsCredit = Boolean(document.getElementById('billKeepExcessCredit')?.checked && remainingExcess > 0.001);
         const creditAmount = keepAsCredit ? remainingExcess : 0;
         const excessAmount = remainingExcess;
-
-        const paymentMode = document.getElementById('billPaymentMode')?.value || 'Cash';
         
         unmarkIdDeleted(billId);
         unmarkIdDeleted('custname_' + name.toLowerCase());
@@ -1903,6 +1870,7 @@ export function saveCustomer(e) {
             excessAmount,
             excessRetainedAsCredit: keepAsCredit,
             creditAmount,
+            ...(oldBill?.returns ? { returns: oldBill.returns, returnedAmount: oldBill.returnedAmount || 0 } : {}),
             date: (index >= 0 && state.customers[index]?.date) || getTodayDateString(),
             savedAt: Date.now()
         };
@@ -2275,17 +2243,17 @@ export function editCosBillItem(index) {
 }
 
 export function calculateCosSalesBalance() {
-    const grandTotal = (state.currentCosBillItems || []).reduce((sum, i) => sum + Number(i.total || 0), 0);
-    const paid = parseFloat(document.getElementById('cosSPaid')?.value) || 0;
-    const difference = grandTotal - paid;
-    const due = Math.max(0, difference);
-    const excess = Math.max(0, -difference);
+    const paidRaw = parseFloat(document.getElementById('cosSPaid')?.value);
+    const totals = calculateBillTotals({
+        items: state.currentCosBillItems || [],
+        paidAmount: Number.isFinite(paidRaw) ? paidRaw : 0
+    });
     const el = document.getElementById('cosSBalance');
     const status = document.getElementById('cosSBalanceStatus');
-    if (el) el.value = due.toFixed(2);
+    if (el) el.value = totals.pendingDue.toFixed(2);
     if (status) {
-        if (difference > 0) { status.textContent = 'BALANCE DUE: ₹' + due.toFixed(2); status.className = 'text-[10px] font-bold mt-1 text-right text-rose-400'; }
-        else if (difference < 0) { status.textContent = 'BALANCE RETURN: ₹' + excess.toFixed(2); status.className = 'text-[10px] font-bold mt-1 text-right text-amber-300'; }
+        if (totals.pendingDue > 0.001) { status.textContent = 'BALANCE DUE: ₹' + totals.pendingDue.toFixed(2); status.className = 'text-[10px] font-bold mt-1 text-right text-rose-400'; }
+        else if (totals.excessCash > 0.001) { status.textContent = 'BALANCE RETURN: ₹' + totals.excessCash.toFixed(2); status.className = 'text-[10px] font-bold mt-1 text-right text-amber-300'; }
         else { status.textContent = 'PAID IN FULL — BALANCE: ₹0.00'; status.className = 'text-[10px] font-bold mt-1 text-right text-emerald-400'; }
     }
 }
@@ -2373,10 +2341,15 @@ export function saveCosSales(e) {
         return;
     }
 
-    const grandTotal = state.currentCosBillItems.reduce((sum, i) => sum + Number(i.total || 0), 0);
-    const paidAmount = Math.max(0, parseFloat(document.getElementById('cosSPaid')?.value) || 0);
-    const pendingAmount = Math.max(0, grandTotal - paidAmount);
-    const excessAmount = Math.max(0, paidAmount - grandTotal);
+    const paidInputRaw = parseFloat(document.getElementById('cosSPaid')?.value);
+    const billCalc = calculateBillTotals({
+        items: state.currentCosBillItems,
+        paidAmount: Number.isFinite(paidInputRaw) ? paidInputRaw : 0
+    });
+    const grandTotal = billCalc.grandTotal;
+    const paidAmount = billCalc.currentBillPaid;
+    const pendingAmount = billCalc.pendingDue;
+    const excessAmount = billCalc.excessCash;
     const billNo = (idx >= 0 && state.cosSales[idx]?.billNo) || getNextCosBillNumber();
     const cosBillId = (idx >= 0 && state.cosSales[idx]?.id) || generateUniqueRecordId('cossale');
     unmarkIdDeleted(cosBillId);
@@ -2389,6 +2362,9 @@ export function saveCosSales(e) {
         customer, phone, saleType, paymentMode,
         items: sortBillItemsAlphabetically(state.currentCosBillItems).map(i => ({...i})),
         grandTotal, paidAmount, pendingAmount, excessAmount,
+        totalReceived: billCalc.paidAmount,
+        paid: paidAmount,
+        balance: pendingAmount,
         date: (idx >= 0 && state.cosSales[idx]?.date) || getTodayDateString(),
         savedAt: Date.now()
     };
@@ -2974,22 +2950,21 @@ export function editCombinedBillItem(index) {
 }
 
 export function calculateCombinedBalance() {
-    const total = (state.currentBillItems || []).reduce((s, i) => s + Number(i.total || 0), 0);
     const paidRaw = document.getElementById('combinedPaidAmt')?.value;
     const isPaidEmpty = paidRaw === '' || paidRaw === undefined;
-    const paid = isPaidEmpty ? total : (parseFloat(paidRaw) || 0);
-    const bal = total - paid;
-    const due = Math.max(0, bal);
-    const excess = Math.max(0, -bal);
+    const totals = calculateBillTotals({
+        items: state.currentBillItems || [],
+        paidAmount: isPaidEmpty ? null : paidRaw
+    });
     const f = document.getElementById('combinedPendingAmt');
     const st = document.getElementById('combinedBalanceStatus');
-    if (f) f.value = due.toFixed(2);
+    if (f) f.value = totals.pendingDue.toFixed(2);
     if (st) {
-        if (bal > 0.001) {
-            st.textContent = 'BALANCE DUE: ₹' + due.toFixed(2);
+        if (totals.pendingDue > 0.001) {
+            st.textContent = 'BALANCE DUE: ₹' + totals.pendingDue.toFixed(2);
             st.className = 'text-xs font-black mt-1 text-right text-rose-400 animate-pulse';
-        } else if (bal < -0.001) {
-            st.textContent = 'BALANCE RETURN / CHANGE: ₹' + excess.toFixed(2);
+        } else if (totals.excessCash > 0.001) {
+            st.textContent = 'BALANCE RETURN / CHANGE: ₹' + totals.excessCash.toFixed(2);
             st.className = 'text-xs font-black mt-1 text-right text-amber-300';
         } else {
             st.textContent = 'PAID IN FULL — BALANCE: ₹0.00';
@@ -3104,11 +3079,16 @@ export function saveCombinedBill(e) {
             return;
         }
 
-        const total = state.currentBillItems.reduce((s, i) => s + Number(i.total || 0), 0);
-        const paidRaw = parseFloat(document.getElementById('combinedPaidAmt')?.value);
-        const paid = Number.isFinite(paidRaw) ? Math.max(0, paidRaw) : total;
-        const due = Math.max(0, total - paid);
-        const excess = Math.max(0, paid - total);
+        const paidInputRaw = document.getElementById('combinedPaidAmt')?.value;
+        const isPaidEmpty = paidInputRaw === '' || paidInputRaw === undefined;
+        const billCalc = calculateBillTotals({
+            items: state.currentBillItems,
+            paidAmount: isPaidEmpty ? null : paidInputRaw
+        });
+        const total = billCalc.grandTotal;
+        const paid = billCalc.currentBillPaid;
+        const due = billCalc.pendingDue;
+        const excess = billCalc.excessCash;
         const old = idx >= 0 ? state.customers[idx] : null;
         const billNo = old?.billNo || getNextCombinedBillNumber();
         unmarkIdDeleted(billNo);
@@ -3130,6 +3110,10 @@ export function saveCombinedBill(e) {
             paidAmount: paid,
             pendingAmount: due,
             excessAmount: excess,
+            totalReceived: billCalc.paidAmount,
+            paid,
+            balance: due,
+            ...(old?.returns ? { returns: old.returns, returnedAmount: old.returnedAmount || 0 } : {}),
             date: old?.date || getTodayDateString(),
             savedAt: Date.now()
         };

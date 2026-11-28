@@ -14,7 +14,7 @@ import {
     addMoreDemandItem,
     removeTempDemandItem,
     saveDemandItem
-} from './dno/dno.js?v=51.2.16';
+} from './dno/dno.js';
 import {
     state,
     loadFromLocalStorage,
@@ -130,7 +130,7 @@ import {
     downloadBillImage,
     sendBillViaWhatsApp,
     closeBillPreview
-} from './billing/invoice-preview.js?v=51.2.37';
+} from './billing/invoice-preview.js';
 
 import {
     renderSalesHistory,

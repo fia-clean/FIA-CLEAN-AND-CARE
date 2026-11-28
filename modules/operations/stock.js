@@ -16,6 +16,7 @@ import {
 } from '../core/state.js';
 import { syncToFirebase, pullFromFirebase } from '../core/db.js';
 import { getProductWholesalePrice, getProductRetailPrice, updateProductDropdown, updateCombinedProductSelect, updateBillQuantityTypeDropdown } from '../billing/billing.js';
+import { round2 } from '../core/accounting-engine.js';
 
 export function updatePackageSelectors() {
     const opts = '<option value="">No Package Mapping</option>' + sortByNameAsc(state.packages).map(x => `<option value="${String(x.id)}">${x.name}${x.size ? ' — ' + x.size : ''} (Stock: ${x.stock} ${x.unit || 'Pcs'})</option>`).join('');
@@ -1114,10 +1115,11 @@ export function saveStockReturn(event, type) {
         product = prodList.find(p => p.id === selectedItem.productId || p.name === itName);
 
         if (refundAction === 'due') {
-            const currentPending = Number(bill.pendingAmount || 0);
-            const dueDeduction = Math.min(currentPending, returnAmount);
-            bill.pendingAmount = Math.max(0, currentPending - dueDeduction);
-            const surplusCash = Math.max(0, returnAmount - dueDeduction);
+            const currentPending = Number(bill.pendingAmount !== undefined ? bill.pendingAmount : (bill.balance || 0));
+            const dueDeduction = round2(Math.min(currentPending, returnAmount));
+            bill.pendingAmount = Math.max(0, round2(currentPending - dueDeduction));
+            bill.balance = bill.pendingAmount;
+            const surplusCash = Math.max(0, round2(returnAmount - dueDeduction));
 
             if (surplusCash > 0) {
                 if (!Array.isArray(state.expenses)) state.expenses = [];
