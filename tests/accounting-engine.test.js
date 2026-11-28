@@ -890,6 +890,52 @@ const localMerged = mergeCustomerBills(
 assertEqual(localMerged[0].paidAmount, 700, 'Test 65: Concurrent offline payments (400 + 300) merged to 700 paid');
 assertEqual(localMerged[0].pendingAmount, 300, 'Test 65: Concurrent offline merge leaves 300 pending');
 
+// Test 66: Cocos Bakery full-wipe recovery (0 pending + bogus via-Bill history + v1 marker) restores 1035 & survives normalizeCustomerRecords
+state.customers = [
+    {
+        id: 'cocos_r1',
+        billNo: 'CLN-0811',
+        name: 'COCOS BAKERY',
+        date: '2026-11-10',
+        grandTotal: 1000,
+        paidAmount: 1000,
+        pendingAmount: 0,
+        paymentHistory: [{ id: 'pay_r1', date: '2026-11-28', amount: 1000, note: 'Bulk due settlement' }]
+    },
+    {
+        id: 'cocos_r2',
+        billNo: 'CLN-0812',
+        name: 'COCOS BAKERY',
+        date: '2026-11-18',
+        grandTotal: 485,
+        paidAmount: 485,
+        pendingAmount: 0,
+        _repairedBalance1035: true,
+        paymentHistory: [{ id: 'bogus_r2', date: '2026-11-28', amount: 485, note: 'Settled automatically via Bill #CLN-0813' }]
+    },
+    {
+        id: 'cocos_r3',
+        billNo: 'CLN-0813',
+        name: 'COCOS BAKERY',
+        date: '2026-11-25',
+        grandTotal: 550,
+        paidAmount: 550,
+        pendingAmount: 0,
+        paymentHistory: []
+    }
+];
+state.cosSales = [];
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('COCOS BAKERY').totalPending, 1035, 'Test 66: Cocos Bakery 0 -> 1035 recovery survives normalizeCustomerRecords');
+assertEqual(state.customers[1].paymentHistory.length, 0, 'Test 66: Synthetic bogus via-Bill paymentHistory cleaned cleanly');
+assertEqual(state.customers[0].paymentHistory.length, 1, 'Test 66: Legitimate 1000 bulk settlement preserved');
+// Settling all 1035 afterwards keeps 0 permanently
+settleCustomerDuesInState({ customerName: 'COCOS BAKERY', payAmt: 1035, payDate: '2026-11-29' });
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('COCOS BAKERY').totalPending, 0, 'Test 66: Paying 1035 later stays 0 permanently');
+
 // Reset test state
 state.customers = [];
 state.cosSales = [];

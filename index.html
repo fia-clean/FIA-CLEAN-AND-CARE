@@ -589,27 +589,23 @@
             } catch(e) {}
 
             // Automatic Cache Buster & SW Upgrade on Version Change
-            (function() {
-                var CURRENT_APP_VERSION = '52.0.3';
+            (async function() {
+                var CURRENT_APP_VERSION = '52.0.4';
                 try {
                     var storedVer = localStorage.getItem('fia_app_version');
-                    if (storedVer && storedVer !== CURRENT_APP_VERSION) {
+                    if (storedVer && storedVer !== CURRENT_APP_VERSION && !window.location.search.includes('forceUpdate=')) {
                         console.log('FIA version upgrade detected (' + storedVer + ' -> ' + CURRENT_APP_VERSION + '). Purging caches...');
                         localStorage.setItem('fia_app_version', CURRENT_APP_VERSION);
                         if ('caches' in window) {
-                            caches.keys().then(function(keys) {
-                                return Promise.all(keys.map(function(k) { return caches.delete(k); }));
-                            }).catch(function() {});
+                            var keys = await caches.keys().catch(function() { return []; });
+                            await Promise.all(keys.map(function(k) { return caches.delete(k); })).catch(function() {});
                         }
                         if ('serviceWorker' in navigator) {
-                            navigator.serviceWorker.getRegistrations().then(function(regs) {
-                                regs.forEach(function(r) { r.unregister(); });
-                            }).catch(function() {});
+                            var regs = await navigator.serviceWorker.getRegistrations().catch(function() { return []; });
+                            await Promise.all(regs.map(function(r) { return r.unregister(); })).catch(function() {});
                         }
-                        setTimeout(function() {
-                            window.location.replace(window.location.origin + window.location.pathname + '?forceUpdate=' + Date.now());
-                        }, 250);
-                    } else if (!storedVer) {
+                        window.location.replace(window.location.origin + window.location.pathname + '?forceUpdate=' + Date.now());
+                    } else if (!storedVer || storedVer !== CURRENT_APP_VERSION) {
                         localStorage.setItem('fia_app_version', CURRENT_APP_VERSION);
                     }
                 } catch(e) {}
@@ -617,7 +613,7 @@
 
             // Force App Update & Cache Busting (Available immediately on page boot)
             window.forceAppUpdate = async function() {
-                if (confirm("Load new updates and clear cache?\n\nThis will activate the latest version (v52.0.3) immediately.")) {
+                if (confirm("Load new updates and clear cache?\n\nThis will activate the latest version (v52.0.4) immediately.")) {
                     try {
                         localStorage.removeItem('fia_app_version');
                         if ('serviceWorker' in navigator) {
@@ -984,7 +980,7 @@
                 </span>
                 <span id="topAppVersionBadge" class="inline-flex items-center gap-1 text-[11px] font-extrabold text-slate-700 bg-white/95 border border-slate-300/90 px-2.5 py-1 rounded-full shadow-2xs whitespace-nowrap shrink-0 cursor-pointer hover:bg-slate-100 transition" onclick="forceAppUpdate()" title="FIA App Version. Tap to check updates / clear cache">
                     <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                    <span>v52.0.3</span>
+                    <span>v52.0.4</span>
                 </span>
             </div>
             <!-- Line 2: Quick Action Buttons (Compact 4-Column Grid on Mobile, Flex on Desktop) -->
@@ -3748,7 +3744,7 @@
     <div id="printSection" class="hidden"></div>
 
     <!-- JavaScript Application Logic (Modular ES6 Architecture) -->
-    <script type="module" src="./modules/app.js?v=52.0.3"></script>
+    <script type="module" src="./modules/app.js?v=52.0.4"></script>
 
     <!-- Fast In-App Notification Toast (Non-blocking) -->
     <div id="appToastBanner" class="hidden fixed top-5 left-1/2 -translate-x-1/2 z-[9999999] px-4 py-2.5 rounded-2xl text-xs font-extrabold shadow-2xl transition-all duration-300 pointer-events-none flex items-center gap-2"></div>
@@ -3794,7 +3790,7 @@
 
         if ('serviceWorker' in navigator && (window.location.protocol.startsWith('http') || window.location.protocol.startsWith('https'))) {
             window.addEventListener('load', function() {
-                navigator.serviceWorker.register('./sw.js?v=52.0.3')
+                navigator.serviceWorker.register('./sw.js?v=52.0.4', { updateViaCache: 'none' })
                     .then(function(reg) {
                         console.log('FIA Service Worker registered, scope:', reg.scope);
                         reg.update();

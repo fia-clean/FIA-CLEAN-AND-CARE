@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fia-clean-care-v52.0.3';
+const CACHE_NAME = 'fia-clean-care-v52.0.4';
 
 // Static core assets to pre-cache immediately on service worker install
 const PRECACHE_ASSETS = [
@@ -120,7 +120,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 1. Navigation / Document requests: Fast Network with 1200ms timeout, falling back to instant cache!
+  // 1. Navigation / Document requests: Fresh network first (no-store, 3000ms timeout) so app updates apply immediately!
   if (request.mode === 'navigate' || request.destination === 'document' || url.pathname.endsWith('.html') || url.pathname.endsWith('/')) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {
@@ -128,37 +128,72 @@ self.addEventListener('fetch', (event) => {
           || await cache.match('./index.html', { ignoreSearch: true })
           || await cache.match('./');
 
-        // If no cached version (first install), fetch from network
-        if (!cached) {
-          return fetch(request).then((networkRes) => {
-            if (networkRes && networkRes.status === 200) {
-              cache.put(request, networkRes.clone());
-            }
-            return networkRes;
-          });
-        }
-
-        // Fast network race: If network responds within 1200ms, use it; otherwise serve cached shell instantly!
-        const timeoutPromise = new Promise((resolve) => {
-          setTimeout(() => resolve(cached), 1200);
-        });
-
-        const networkPromise = fetch(request)
+        const networkFetch = fetch(new Request(request.url, { cache: 'no-store' }))
           .then((networkRes) => {
             if (networkRes && networkRes.status === 200) {
               cache.put(request, networkRes.clone());
+              cache.put('./index.html', networkRes.clone());
+              cache.put('./', networkRes.clone());
             }
             return networkRes;
           })
-          .catch(() => cached);
+          .catch(() => null);
 
-        return Promise.race([networkPromise, timeoutPromise]);
+        if (!cached) {
+          const fresh = await networkFetch;
+          return fresh || new Response('Offline', { status: 503 });
+        }
+
+        const timeoutPromise = new Promise((resolve) => {
+          setTimeout(() => resolve(cached), 3000);
+        });
+
+        const winner = await Promise.race([
+          networkFetch.then((res) => res || cached),
+          timeoutPromise
+        ]);
+        return winner || cached;
       })
     );
     return;
   }
 
-  // 2. Local app assets (HTML, manifest, icons, JS modules, CSS) - Stale While Revalidate (Instant Cache response!)
+  // 2. Local app logic (./modules/* & ./style.css): Network-First (no-store) to guarantee zero stale JS module mismatches!
+  if (url.origin === location.origin && (url.pathname.includes('/modules/') || url.pathname.endsWith('/style.css') || url.pathname.endsWith('.js'))) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cached = await cache.match(request, { ignoreSearch: true })
+          || await cache.match(request.url.split('?')[0], { ignoreSearch: true });
+
+        const networkFetch = fetch(new Request(request.url, { cache: 'no-store' }))
+          .then((networkResponse) => {
+            if (networkResponse && networkResponse.status === 200) {
+              cache.put(request, networkResponse.clone());
+            }
+            return networkResponse;
+          })
+          .catch(() => null);
+
+        if (!cached) {
+          const fresh = await networkFetch;
+          return fresh || new Response('', { status: 504 });
+        }
+
+        const timeoutPromise = new Promise((resolve) => {
+          setTimeout(() => resolve(cached), 3000);
+        });
+
+        const winner = await Promise.race([
+          networkFetch.then((res) => res || cached),
+          timeoutPromise
+        ]);
+        return winner || cached;
+      })
+    );
+    return;
+  }
+
+  // 3. Other local static assets (manifest, icons, ./lib/* vendor bundles) - Stale While Revalidate (Instant Cache response!)
   if (url.origin === location.origin) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {

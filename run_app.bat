@@ -4,7 +4,7 @@ color 0B
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - APPLICATION LAUNCHER
-echo                  Version: v52.0.3 (Unified Accounting Engine)
+echo                  Version: v52.0.4 (Unified Accounting Engine)
 echo ====================================================================
 echo.
 
