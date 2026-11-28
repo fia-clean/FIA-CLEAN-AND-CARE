@@ -949,6 +949,12 @@ export function renderAll() {
     if (document.getElementById('sectionDno') && !document.getElementById('sectionDno').classList.contains('hidden')) {
         safeRun(renderDno);
     }
+    if (document.getElementById('dueAmountListModal') && !document.getElementById('dueAmountListModal').classList.contains('hidden')) {
+        safeRun(renderDueAmountList);
+    }
+    if (document.getElementById('customerReportSubContent') && !document.getElementById('customerReportSubContent').classList.contains('hidden')) {
+        safeRun(renderCustomerConsolidationReport);
+    }
 }
 
 // ================= BROWSER POPSTATE & HISTORY =================

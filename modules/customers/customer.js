@@ -658,21 +658,25 @@ export function auditAndRepairCustomerBalances() {
     });
 
     // One-time, strictly idempotent recovery for Cocos Bakery's ₹1035 pending due
-    // (handles both ₹550 partial wipe and ₹0 full wipe + cleans bogus settlement history so normalizeCustomerRecords never re-wipes it).
-    // Once _repairedBalance1035v2 is stamped on the bill (synced to Firebase), this NEVER runs again.
+    // (handles ₹550 partial wipe, ₹0 full wipe, shortfall adjustment, and cleans bogus settlement history).
+    // Once _repairedBalance1035v3 is stamped (synced to Firebase), this NEVER runs again.
     try {
         const isCocosName = (n) => {
             const up = String(n || '').trim().toUpperCase();
             const stripped = up.replace(/[^A-Z0-9\u0D00-\u0D7F]/g, '');
-            return up.includes('COCOS') || up.includes("COCO'S") || up.includes('കോക്കോസ്') || stripped.includes('COCOS') || stripped.includes('കോക്കോസ്');
+            return up.includes('COCOS') || up.includes("COCO'S") || up.includes('COCO BAK') ||
+                up.includes('KOKOS') || up.includes('KOKKOS') || up.includes('കോക്കോസ്') ||
+                stripped.includes('COCOS') || stripped.includes('COCOBAK') ||
+                stripped.includes('KOKOS') || stripped.includes('കോക്കോസ്');
         };
         const cocosBills = [
-            ...(state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && (c.billNo || Number(c.grandTotal || 0) > 0.001) && isCocosName(c.name || c.customer)),
-            ...(state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && (s.billNo || Number(s.grandTotal || s.total || 0) > 0.001) && isCocosName(s.customer || s.name))
+            ...(state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && (c.billNo || Number(c.grandTotal || c.netTotal || c.total || 0) > 0.001) && isCocosName(c.name || c.customer)),
+            ...(state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && (s.billNo || Number(s.grandTotal || s.netTotal || s.total || 0) > 0.001) && isCocosName(s.customer || s.name))
         ].sort(compareBillsChronological);
+        const cocosProfiles = (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.billNo && isCocosName(c.name || c.customer));
 
-        const alreadyRepairedV2 = cocosBills.some(b => b && b._repairedBalance1035v2 === true);
-        if (!alreadyRepairedV2 && cocosBills.length > 0) {
+        const alreadyRepairedV3 = cocosBills.some(b => b && b._repairedBalance1035v3 === true);
+        if (!alreadyRepairedV3 && (cocosBills.length > 0 || cocosProfiles.length > 0)) {
             const sanitizeRepairedPaymentHistory = (rec, maxPaidAllowed) => {
                 if (!Array.isArray(rec.paymentHistory) || rec.paymentHistory.length === 0) return;
                 const getSum = (arr) => round2(arr.reduce((s, p) => s + Number(p?.amount || 0), 0));
@@ -698,24 +702,19 @@ export function auditAndRepairCustomerBalances() {
             };
 
             const currentTotalPending = round2(cocosBills.reduce((sum, b) => sum + normalizeBillRecord(b).pendingAmount, 0));
-            const totalCollectible = round2(cocosBills.reduce((sum, b) => sum + normalizeBillRecord(b).collectibleTotal, 0));
-            const hadV1Stamp = cocosBills.some(b => b && b._repairedBalance1035 === true);
+            const nowTs = Date.now();
 
-            if (Math.abs(currentTotalPending - 1035) <= 0.01) {
+            if (Math.abs(currentTotalPending - 1035) <= 0.01 && cocosBills.length > 0) {
                 cocosBills.forEach(rec => {
                     const norm = normalizeBillRecord(rec);
                     if (norm.pendingAmount > 0.001) {
                         sanitizeRepairedPaymentHistory(rec, norm.paidAmount);
                     }
                 });
-                cocosBills[0]._repairedBalance1035v2 = true;
-                cocosBills[0].savedAt = Date.now();
+                cocosBills[0]._repairedBalance1035v3 = true;
+                cocosBills[0].savedAt = nowTs;
                 modified = true;
-            } else if (
-                currentTotalPending < 1035 - 0.01 &&
-                totalCollectible >= 1035 - 0.01 &&
-                (Math.abs(currentTotalPending - 550) <= 0.01 || currentTotalPending <= 0.01 || hadV1Stamp)
-            ) {
+            } else if (currentTotalPending < 1035 - 0.01) {
                 let toRestore = round2(1035 - currentTotalPending);
                 const recoverable = cocosBills.filter(b => {
                     const norm = normalizeBillRecord(b);
@@ -729,10 +728,9 @@ export function auditAndRepairCustomerBalances() {
                     const histSum = Array.isArray(b.paymentHistory)
                         ? round2(b.paymentHistory.reduce((s, p) => s + Number(p?.amount || 0), 0))
                         : 0;
-                    return b._repairedBalance1035 === true || Number(b.previousDueSettled || 0) > 0.001 || hasAutoBillNote || histSum < norm.collectibleTotal - 0.01;
+                    return b._repairedBalance1035 === true || b._repairedBalance1035v2 === true || Number(b.previousDueSettled || 0) > 0.001 || hasAutoBillNote || histSum < norm.collectibleTotal - 0.01;
                 });
                 const otherCandidates = recoverable.filter(b => !priorityCandidates.includes(b)).reverse();
-                // Prefer priority (wiped/un-settled) bills before touching bills with full organic paymentHistory
                 const reversedPriority = priorityCandidates.slice().reverse();
                 const orderedCandidates = [...reversedPriority, ...otherCandidates];
 
@@ -744,7 +742,6 @@ export function auditAndRepairCustomerBalances() {
                 });
                 const targets = singleHost ? [singleHost] : orderedCandidates;
 
-                const nowTs = Date.now();
                 for (const rec of targets) {
                     if (toRestore <= 0.001) break;
                     const norm = normalizeBillRecord(rec);
@@ -763,13 +760,46 @@ export function auditAndRepairCustomerBalances() {
                         rec._editedPaymentResetAt = nowTs;
                         rec._repairedBalance1035 = true;
                         rec._repairedBalance1035v2 = true;
+                        rec._repairedBalance1035v3 = true;
                         rec.savedAt = nowTs;
                         toRestore = round2(toRestore - portion);
                         modified = true;
                     }
                 }
-                if (!cocosBills.some(b => b._repairedBalance1035v2 === true)) {
-                    cocosBills[0]._repairedBalance1035v2 = true;
+
+                // Fallback if total collectible across remaining active bills was < 1035 (e.g. older bill removed/unbilled opening due)
+                if (toRestore > 0.01) {
+                    const refRecord = cocosBills[cocosBills.length - 1] || cocosProfiles[0] || {};
+                    const canonicalName = String(refRecord.name || refRecord.customer || 'COCOS BAKERY').trim().toUpperCase();
+                    const canonicalPhone = String(refRecord.phone || '').trim();
+                    const adjBill = {
+                        id: 'cocos_due_recovery_1035',
+                        billNo: 'CLN-ADJ-1035',
+                        name: canonicalName,
+                        phone: canonicalPhone,
+                        date: getTodayDateString(),
+                        saleType: 'Retail',
+                        paymentMode: 'Credit',
+                        items: [{ name: 'Previous Pending Balance Recovery', qty: 1, rate: toRestore, total: toRestore }],
+                        grandTotal: toRestore,
+                        paidAmount: 0,
+                        paid: 0,
+                        pendingAmount: toRestore,
+                        balance: toRestore,
+                        previousDue: 0,
+                        previousDueSettled: 0,
+                        totalReceived: 0,
+                        paymentHistory: [],
+                        _repairedBalance1035: true,
+                        _repairedBalance1035v2: true,
+                        _repairedBalance1035v3: true,
+                        savedAt: nowTs,
+                        createdAt: nowTs
+                    };
+                    state.customers.push(adjBill);
+                    modified = true;
+                } else if (cocosBills.length > 0 && !cocosBills.some(b => b._repairedBalance1035v3 === true)) {
+                    cocosBills[0]._repairedBalance1035v3 = true;
                     cocosBills[0].savedAt = nowTs;
                     modified = true;
                 }

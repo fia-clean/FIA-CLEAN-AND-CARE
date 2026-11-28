@@ -4,7 +4,7 @@ color 0A
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - AUTOMATED REGRESSION TESTS
-echo                  Version: v52.0.4 (Unified Accounting Engine)
+echo                  Version: v52.0.5 (Unified Accounting Engine)
 echo ====================================================================
 echo.
 

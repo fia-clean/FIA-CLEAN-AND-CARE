@@ -1,11 +1,11 @@
 @echo off
 setlocal enabledelayedexpansion
-title FIA CLEAN & CARE - Git Push to GitHub v52.0.4
+title FIA CLEAN & CARE - Git Push to GitHub v52.0.5
 color 0A
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - ONE-CLICK APP UPDATER
-echo               Version: v52.0.4 (Unified Accounting Engine)
+echo               Version: v52.0.5 (Unified Accounting Engine)
 echo ====================================================================
 echo.
 
@@ -15,7 +15,7 @@ echo [1/4] Checking Changed Files...
 git status -s
 echo.
 
-set COMMIT_MSG=Release v52.0.4: Network-first cache fix and Cocos Bakery ₹1035 balance recovery (%date% %time%)
+set COMMIT_MSG=Release v52.0.5: Importmap HTTP cache-busting and guaranteed Cocos 1035 recovery (%date% %time%)
 
 echo [2/4] Staging all files...
 git add -A
@@ -40,14 +40,14 @@ if %errorlevel% equ 0 (
     color 0A
     echo.
     echo ====================================================================
-    echo        [SUCCESS] APP v52.0.4 UPDATED AND PUSHED TO GITHUB!
+    echo        [SUCCESS] APP v52.0.5 UPDATED AND PUSHED TO GITHUB!
     echo ====================================================================
     echo.
     echo  ------------------------------------------------------------------
-    echo   HOW TO ACTIVATE v52.0.4 ON YOUR PHONE / PC:
+    echo   HOW TO ACTIVATE v52.0.5 ON YOUR PHONE / PC:
     echo  ------------------------------------------------------------------
-    echo   1. Open FIA Clean App on your phone / PC.
-    echo   2. Tap the version badge at top: [ v52.0.4 ] (or previous version)
+    echo   1. Wait ~60 seconds for GitHub Pages to publish v52.0.5.
+    echo   2. Tap the version badge at top: [ v52.0.5 ] (or previous version)
     echo   3. Tap 'OK' - Cache clears and updates instantly!
     echo.
     echo   (Or go to Settings --^> 'Check for Updates / Clear Cache')

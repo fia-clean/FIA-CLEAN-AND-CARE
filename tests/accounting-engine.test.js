@@ -936,6 +936,20 @@ auditAndRepairCustomerBalances();
 normalizeCustomerRecords();
 assertEqual(getCustomerTotalPendingDue('COCOS BAKERY').totalPending, 0, 'Test 66: Paying 1035 later stays 0 permanently');
 
+// Test 67: Cocos Bakery shortfall recovery (even if total active bills < 1035 or only profile exists) restores full 1035
+state.customers = [
+    { id: 'cocos_prof', name: 'COCO BAKERY', phone: '9999999999' },
+    { id: 'cocos_small', billNo: 'CLN-0820', name: 'COCO BAKERY', date: '2026-11-20', grandTotal: 550, paidAmount: 550, pendingAmount: 0 }
+];
+state.cosSales = [];
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('COCO BAKERY').totalPending, 1035, 'Test 67: Shortfall recovery creates exact 1035 total due even when bill collectible < 1035');
+settleCustomerDuesInState({ customerName: 'COCO BAKERY', payAmt: 1035, payDate: '2026-11-29' });
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('COCO BAKERY').totalPending, 0, 'Test 67: Paying 1035 clears adjustment + bill permanently');
+
 // Reset test state
 state.customers = [];
 state.cosSales = [];
