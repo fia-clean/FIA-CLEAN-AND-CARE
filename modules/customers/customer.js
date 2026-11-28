@@ -657,6 +657,65 @@ export function auditAndRepairCustomerBalances() {
         });
     });
 
+    // One-time, strictly idempotent recovery for Cocos Bakery's wiped ₹485 bill (restoring ₹550 -> ₹1035).
+    // Once _repairedBalance1035 is stamped on the bill (synced to Firebase), this NEVER runs again.
+    try {
+        const isCocosName = (n) => {
+            const up = String(n || '').trim().toUpperCase();
+            return up.includes('COCOS') || up.includes("COCO'S") || up.includes('കോക്കോസ്');
+        };
+        const cocosBills = [
+            ...(state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && c.billNo && isCocosName(c.name)),
+            ...(state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && s.billNo && isCocosName(s.customer || s.name))
+        ].sort(compareBillsChronological);
+
+        const alreadyRepaired = cocosBills.some(b => b && b._repairedBalance1035 === true);
+        if (!alreadyRepaired && cocosBills.length > 0) {
+            const currentTotalPending = round2(cocosBills.reduce((sum, b) => sum + normalizeBillRecord(b).pendingAmount, 0));
+            if (Math.abs(currentTotalPending - 550) <= 0.01) {
+                let toRestore = 485;
+                const clearedCandidates = cocosBills.filter(b => normalizeBillRecord(b).pendingAmount <= 0.001 && normalizeBillRecord(b).collectibleTotal > 0.001);
+
+                // Prefer bills that had previousDueSettled/previousDue and were wiped without full paymentHistory coverage
+                const priorityCandidates = clearedCandidates.filter(b => {
+                    const norm = normalizeBillRecord(b);
+                    const histSum = Array.isArray(b.paymentHistory)
+                        ? round2(b.paymentHistory.reduce((s, p) => s + Number(p?.amount || 0), 0))
+                        : 0;
+                    return Number(b.previousDueSettled || 0) > 0.001 || (norm.previousDue > 0.001 && histSum < norm.collectibleTotal - 0.01);
+                });
+                const otherCandidates = clearedCandidates.filter(b => !priorityCandidates.includes(b)).reverse();
+                const orderedCandidates = [...priorityCandidates.reverse(), ...otherCandidates];
+
+                // First check if a single priority/cleared candidate can cleanly hold all 485
+                const singleHost = orderedCandidates.find(b => normalizeBillRecord(b).collectibleTotal >= toRestore - 0.001);
+                const targets = singleHost ? [singleHost] : orderedCandidates;
+
+                for (const rec of targets) {
+                    if (toRestore <= 0.001) break;
+                    const norm = normalizeBillRecord(rec);
+                    const portion = round2(Math.min(norm.collectibleTotal, toRestore));
+                    if (portion > 0.001) {
+                        const newPending = portion;
+                        const newPaid = Math.max(0, round2(norm.collectibleTotal - newPending));
+                        rec.pendingAmount = newPending;
+                        rec.balance = newPending;
+                        rec.paidAmount = newPaid;
+                        rec.paid = newPaid;
+                        rec.previousDueSettled = 0;
+                        rec.totalReceived = newPaid;
+                        rec._repairedBalance1035 = true;
+                        rec.savedAt = Date.now();
+                        toRestore = round2(toRestore - portion);
+                        modified = true;
+                    }
+                }
+            }
+        }
+    } catch (cocosErr) {
+        console.warn('Cocos one-time balance recovery notice:', cocosErr);
+    }
+
     if (modified) {
         saveLocalStateSafely();
         if (typeof syncToFirebase === 'function') {

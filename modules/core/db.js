@@ -17,6 +17,7 @@ import {
     normalizeCustomerRecords,
     normalizePurchases
 } from './state.js';
+import { round2, normalizeBillRecord } from './accounting-engine.js';
 
 export let lastLocalCloudUpdatedAt = 0;
 
@@ -304,6 +305,43 @@ export function mergeCollection(localList, cloudList, idField = 'id') {
     return Array.from(map.values());
 }
 
+function mergeBillWithConcurrentPayments(winner, loser) {
+    const merged = { ...loser, ...winner };
+    if (merged.isCancelled || merged.status === 'cancelled') return merged;
+    const winHist = Array.isArray(winner.paymentHistory) ? [...winner.paymentHistory] : [];
+    const loseHist = Array.isArray(loser.paymentHistory) ? loser.paymentHistory : [];
+
+    if (loseHist.length > 0) {
+        const winIds = new Set(winHist.map(p => p && p.id).filter(Boolean));
+        const resetAt = Number(winner._editedPaymentResetAt || 0);
+        let addedAmount = 0;
+        loseHist.forEach(p => {
+            if (!p || !p.id || winIds.has(p.id)) return;
+            const note = String(p.note || '');
+            // Never resurrect bill-triggered settlements that may have been reverted on edit
+            if (note.includes('via Bill #')) return;
+            const pTime = Number(p.timestamp || 0);
+            if (resetAt > 0 && pTime <= resetAt) return;
+            winHist.push(p);
+            winIds.add(p.id);
+            addedAmount = round2(addedAmount + Number(p.amount || 0));
+        });
+        if (addedAmount > 0.001) {
+            const norm = normalizeBillRecord(merged);
+            const newPaid = Math.min(norm.collectibleTotal, round2(norm.paidAmount + addedAmount));
+            const newPending = Math.max(0, round2(norm.collectibleTotal - newPaid));
+            merged.paidAmount = newPaid;
+            merged.paid = newPaid;
+            merged.pendingAmount = newPending;
+            merged.balance = newPending;
+            merged.totalReceived = Math.max(Number(merged.totalReceived || 0), round2(newPaid + Number(merged.previousDueSettled || 0)));
+            merged.paymentHistory = winHist;
+            merged.savedAt = Math.max(Number(winner.savedAt || 0), Number(loser.savedAt || 0), Date.now());
+        }
+    }
+    return merged;
+}
+
 export function mergeCustomerBills(localList, cloudList) {
     const profileMap = new Map(); // key: UPPERCASE customer name
     const billMap = new Map();    // key: lowercase unique bill ID
@@ -322,9 +360,13 @@ export function mergeCustomerBills(localList, cloudList) {
                 const incomingTime = Number(c.savedAt || c.createdAt || 0);
                 const existingTime = Number(existing.savedAt || existing.createdAt || 0);
                 if (incomingTime >= existingTime) {
-                    billMap.set(billId, { ...existing, ...c, phone: c.phone || existing.phone || '' });
-                } else if (!existing.phone && c.phone) {
-                    existing.phone = c.phone;
+                    const merged = mergeBillWithConcurrentPayments(c, existing);
+                    merged.phone = c.phone || existing.phone || '';
+                    billMap.set(billId, merged);
+                } else {
+                    const merged = mergeBillWithConcurrentPayments(existing, c);
+                    if (!merged.phone && c.phone) merged.phone = c.phone;
+                    billMap.set(billId, merged);
                 }
             }
         } else {
@@ -395,7 +437,9 @@ export function mergeCosSales(localList, cloudList) {
             const incomingTime = Number(s.savedAt || s.createdAt || 0);
             const existingTime = Number(existing.savedAt || existing.createdAt || 0);
             if (incomingTime >= existingTime) {
-                saleMap.set(saleId, { ...existing, ...s });
+                saleMap.set(saleId, mergeBillWithConcurrentPayments(s, existing));
+            } else {
+                saleMap.set(saleId, mergeBillWithConcurrentPayments(existing, s));
             }
         }
     };

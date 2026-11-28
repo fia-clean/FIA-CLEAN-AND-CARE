@@ -25,6 +25,7 @@ import {
     getCustomerTotalPendingDue
 } from '../modules/customers/customer.js';
 import { calculateInvoicePreviewBalances } from '../modules/billing/invoice-preview.js';
+import { mergeCustomerBills } from '../modules/core/db.js';
 
 let passed = 0;
 let failed = 0;
@@ -834,6 +835,60 @@ assertEqual(previewRes.allocations[1].remainingBalance, 450, 'Test 63: Preview s
 assertEqual(state.customers[0].pendingAmount, 400, 'Test 63: Dry-run preview does not mutate state');
 settleCustomerDuesInState({ customerName: 'PREVIEW TEST', payAmt: 650, payDate: '2026-11-28' });
 assertEqual(getCustomerTotalPendingDue('PREVIEW TEST').totalPending, previewRes.remainingDue, 'Test 63: Actual settlement matches preview exactly');
+
+// Test 64: One-time Cocos Bakery recovery restores wiped ₹485 (550 -> 1035) and stays idempotent when paid later
+state.customers = [
+    {
+        id: 'cocos_b1',
+        billNo: 'CLN-0801',
+        name: 'COCOS BAKERY',
+        date: '2026-11-10',
+        grandTotal: 1000,
+        paidAmount: 1000,
+        pendingAmount: 0,
+        paymentHistory: [{ id: 'pay_1000', date: '2026-11-28', amount: 1000, note: 'Due settlement across multiple bills' }]
+    },
+    {
+        id: 'cocos_b2',
+        billNo: 'CLN-0802',
+        name: 'COCOS BAKERY',
+        date: '2026-11-18',
+        grandTotal: 985,
+        paidAmount: 985,
+        pendingAmount: 0,
+        previousDue: 1000,
+        previousDueSettled: 1000,
+        totalReceived: 1985,
+        paymentHistory: []
+    },
+    {
+        id: 'cocos_b3',
+        billNo: 'CLN-0803',
+        name: 'COCOS BAKERY',
+        date: '2026-11-25',
+        grandTotal: 550,
+        paidAmount: 0,
+        pendingAmount: 550,
+        paymentHistory: []
+    }
+];
+state.cosSales = [];
+auditAndRepairCustomerBalances();
+assertEqual(getCustomerTotalPendingDue('COCOS BAKERY').totalPending, 1035, 'Test 64: Cocos Bakery wiped 485 restored so total pending is 1035');
+assertEqual(state.customers[1].pendingAmount, 485, 'Test 64: Bill 2 pendingAmount restored to 485');
+assertEqual(state.customers[1]._repairedBalance1035, true, 'Test 64: One-time repair marker stamped');
+// Paying 485 later reduces due to 550 and auditAndRepairCustomerBalances does NOT re-trigger
+settleCustomerDuesInState({ customerName: 'COCOS BAKERY', payAmt: 485, payDate: '2026-11-29' });
+auditAndRepairCustomerBalances();
+assertEqual(getCustomerTotalPendingDue('COCOS BAKERY').totalPending, 550, 'Test 64: Paying 485 stays at 550 (repair never re-triggers)');
+
+// Test 65: Concurrent multi-device merge preserves offline paymentHistory from both devices
+const localMerged = mergeCustomerBills(
+    [{ id: 'm1', billNo: 'CLN-0901', name: 'MULTI SHOP', grandTotal: 1000, paidAmount: 400, pendingAmount: 600, savedAt: 2000, paymentHistory: [{ id: 'p_dev1', amount: 400, timestamp: 1500, note: 'Direct' }] }],
+    [{ id: 'm1', billNo: 'CLN-0901', name: 'MULTI SHOP', grandTotal: 1000, paidAmount: 300, pendingAmount: 700, savedAt: 1800, paymentHistory: [{ id: 'p_dev2', amount: 300, timestamp: 1800, note: 'Direct' }] }]
+);
+assertEqual(localMerged[0].paidAmount, 700, 'Test 65: Concurrent offline payments (400 + 300) merged to 700 paid');
+assertEqual(localMerged[0].pendingAmount, 300, 'Test 65: Concurrent offline merge leaves 300 pending');
 
 // Reset test state
 state.customers = [];

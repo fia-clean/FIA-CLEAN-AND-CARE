@@ -209,6 +209,8 @@ import {
     saveCustomer,
     renderCustomers,
     editCustomerBill,
+    editCosSale,
+    editCosSaleBill,
     deleteCurrentEditedBill,
     editCombinedSavedBill,
     resetCustomerForm,
@@ -443,6 +445,8 @@ if (typeof window !== 'undefined') {
     window.onSalesHistoryCustomDateChange = onSalesHistoryCustomDateChange;
     window.deleteCustomerBill = deleteCustomerBill;
     window.deleteCosSale = deleteCosSale;
+    window.editCosSale = editCosSale;
+    window.editCosSaleBill = editCosSaleBill;
     window.adjustEditedPayment = adjustEditedPayment;
     window.adjustCosmeticsSalePayment = adjustCosmeticsSalePayment;
     window.renderProductSalesAnalysis = renderProductSalesAnalysis;

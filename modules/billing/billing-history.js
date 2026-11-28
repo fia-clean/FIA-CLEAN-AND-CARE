@@ -16,7 +16,7 @@ import {
 } from '../core/state.js';
 import { syncToFirebase, pullFromFirebase } from '../core/db.js';
 import { isAuthorizedPin } from '../core/auth.js';
-import { normalizeBillRecord, compareBillsChronological } from '../core/accounting-engine.js';
+import { normalizeBillRecord, compareBillsChronological, round2 } from '../core/accounting-engine.js';
 
 export let salesHistoryPeriod = 'all'; // 'all', 'today', 'this_week', 'this_month', 'custom'
 export let salesHistoryStartDate = '';
@@ -672,9 +672,13 @@ export function adjustEditedPayment(direction) {
         return;
     }
     const c = state.customers[index];
-    const grandTotal = Number(c.grandTotal || (state.currentBillItems || []).reduce((sum, i) => sum + Number(i.total || 0), 0));
+    const itemsSum = (state.currentBillItems || []).reduce((sum, i) => sum + Number(i.total || 0), 0);
+    const discount = parseFloat(document.getElementById('billDiscountAmt')?.value) || Number(c.discount || 0);
+    const grandTotal = Math.max(0, round2((itemsSum > 0 ? itemsSum : Number(c.grandTotal || 0)) - discount));
+    const prevDue = Math.max(0, parseFloat(document.getElementById('billPreviousDue')?.value) || Number(c.previousDue || 0));
+    const maxPayable = round2(grandTotal + prevDue);
     let paid = Number(document.getElementById('billPaidAmt')?.value) || 0;
-    paid = direction === 'add' ? Math.min(grandTotal, paid + amount) : Math.max(0, paid - amount);
+    paid = direction === 'add' ? round2(Math.min(maxPayable, paid + amount)) : Math.max(0, round2(paid - amount));
     const paidInput = document.getElementById('billPaidAmt');
     if (paidInput) paidInput.value = paid.toFixed(2);
     const adjInput = document.getElementById('paymentAdjustmentAmt');
@@ -696,20 +700,21 @@ export function adjustCosmeticsSalePayment(direction) {
     const sale = state.cosSales[index];
     const total = normalizeCosSale(sale).grandTotal;
     let paid = Number(document.getElementById('cosSPaid')?.value) || 0;
-    paid = direction === 'add' ? Math.min(total, paid + amount) : Math.max(0, paid - amount);
-    if (Array.isArray(sale.items)) {
-        sale.paidAmount = paid;
-        sale.pendingAmount = Math.max(0, total - paid);
-    } else {
-        sale.paid = paid;
-        sale.balance = Math.max(0, total - paid);
-    }
+    paid = direction === 'add' ? round2(Math.min(total, paid + amount)) : Math.max(0, round2(paid - amount));
+    const pending = Math.max(0, round2(total - paid));
+    sale.paidAmount = paid;
+    sale.pendingAmount = pending;
+    sale.paid = paid;
+    sale.balance = pending;
+    sale.totalReceived = Math.max(Number(sale.totalReceived || 0), paid);
+    sale.savedAt = Date.now();
     const paidEl = document.getElementById('cosSPaid');
     if (paidEl) paidEl.value = paid.toFixed(2);
     const balEl = document.getElementById('cosSBalance');
-    if (balEl) balEl.value = Math.max(0, total - paid).toFixed(2);
+    if (balEl) balEl.value = pending.toFixed(2);
     const cosAdj = document.getElementById('cosmeticsPaymentAdjustmentAmt');
     if (cosAdj) cosAdj.value = '';
+    saveLocalStateSafely();
     syncToFirebase();
     if (window.renderCosSales) window.renderCosSales();
     if (window.renderCosmeticsSummary) window.renderCosmeticsSummary();

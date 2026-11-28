@@ -12,7 +12,7 @@ import {
     saveLocalStateSafely,
     dateSortValue
 } from '../core/state.js';
-import { round2, calculateBillTotals, allocatePaymentFIFO } from '../core/accounting-engine.js';
+import { round2, calculateBillTotals, allocatePaymentFIFO, normalizeBillRecord } from '../core/accounting-engine.js';
 import { syncToFirebase } from '../core/db.js';
 import { previewBill, previewCosSaleBill, sortBillItemsAlphabetically, getCleanInvoiceProductName, formatInvoiceItemQty } from './invoice-preview.js';
 import { normalizeCosSale } from './billing-history.js';
@@ -1809,10 +1809,16 @@ export function saveCustomer(e) {
             });
         }
 
+        const oldReturns = Array.isArray(oldBill?.returns) && oldBill.returns.length > 0 ? oldBill.returns : null;
+        const dueReturned = oldReturns
+            ? round2(oldReturns.reduce((s, r) => s + (r && r.refundType === 'due' ? (Number(r.returnAmount || r.amount) || 0) : 0), 0))
+            : 0;
+        const collectibleGrandTotal = Math.max(0, round2(grandTotal - dueReturned));
+
         const safePaidAmount = billCalc.paidAmount;
-        const currentBillPaid = billCalc.currentBillPaid;
-        const pendingAmount = billCalc.pendingDue;
-        let excessCash = billCalc.excessCash;
+        const currentBillPaid = dueReturned > 0 ? round2(Math.min(collectibleGrandTotal, safePaidAmount)) : billCalc.currentBillPaid;
+        const pendingAmount = dueReturned > 0 ? Math.max(0, round2(collectibleGrandTotal - currentBillPaid)) : billCalc.pendingDue;
+        let excessCash = dueReturned > 0 ? Math.max(0, round2(safePaidAmount - collectibleGrandTotal)) : billCalc.excessCash;
         let duesSettled = 0;
         const paymentMode = document.getElementById('billPaymentMode')?.value || 'Cash';
 
@@ -1847,6 +1853,18 @@ export function saveCustomer(e) {
             existingProfile.savedAt = Date.now();
         }
 
+        // Preserve existing paymentHistory when editing non-payment fields (or when currentBillPaid covers it)
+        let preservedPaymentHistory;
+        let editedPaymentResetAt = oldBill?._editedPaymentResetAt || 0;
+        if (Array.isArray(oldBill?.paymentHistory) && oldBill.paymentHistory.length > 0) {
+            const histSum = round2(oldBill.paymentHistory.reduce((s, p) => s + Number(p?.amount || 0), 0));
+            if (currentBillPaid >= histSum - 0.01) {
+                preservedPaymentHistory = oldBill.paymentHistory;
+            } else {
+                editedPaymentResetAt = Date.now();
+            }
+        }
+
         const customerData = {
             id: billId,
             billNo,
@@ -1870,7 +1888,9 @@ export function saveCustomer(e) {
             excessAmount,
             excessRetainedAsCredit: keepAsCredit,
             creditAmount,
-            ...(oldBill?.returns ? { returns: oldBill.returns, returnedAmount: oldBill.returnedAmount || 0 } : {}),
+            ...(preservedPaymentHistory ? { paymentHistory: preservedPaymentHistory } : {}),
+            ...(editedPaymentResetAt ? { _editedPaymentResetAt: editedPaymentResetAt } : {}),
+            ...(oldReturns ? { returns: oldReturns, returnedAmount: oldBill.returnedAmount || dueReturned } : {}),
             date: (index >= 0 && state.customers[index]?.date) || getTodayDateString(),
             savedAt: Date.now()
         };
@@ -2010,10 +2030,16 @@ export function editCustomerBill(identifier) {
     renderBillPreviewInput();
     const discountEl = document.getElementById('billDiscountAmt');
     if (discountEl) discountEl.value = (c.discount !== undefined && Number(c.discount) > 0) ? Number(c.discount) : '';
-    const effectivePaid = Number(c.totalReceived !== undefined 
-        ? c.totalReceived 
-        : (Number(c.paidAmount || 0) + Number(c.previousDueSettled || 0)));
-    document.getElementById('billPaidAmt').value = effectivePaid > 0 ? effectivePaid.toFixed(2) : (c.grandTotal ? Number(c.grandTotal).toFixed(2) : '');
+    const hasPaidField = c.totalReceived !== undefined || c.paidAmount !== undefined || c.paid !== undefined;
+    const effectivePaid = c.totalReceived !== undefined
+        ? Number(c.totalReceived)
+        : (c.paidAmount !== undefined
+            ? round2(Number(c.paidAmount || 0) + Number(c.previousDueSettled || 0))
+            : (c.paid !== undefined ? Number(c.paid) : Number(c.grandTotal || 0)));
+    const paidEl = document.getElementById('billPaidAmt');
+    if (paidEl) {
+        paidEl.value = hasPaidField ? effectivePaid.toFixed(2) : (c.grandTotal ? Number(c.grandTotal).toFixed(2) : '');
+    }
     const paymentModeEl = document.getElementById('billPaymentMode');
     if (paymentModeEl) paymentModeEl.value = c.paymentMode || 'Cash';
     
@@ -2386,6 +2412,32 @@ export function renderCosSales() {
     renderCosmeticsSummary();
     renderCustomerConsolidationReport();
 }
+
+export function editCosSale(identifier) {
+    let index = -1;
+    if (typeof identifier === 'number') {
+        index = identifier;
+    } else if (identifier !== undefined && identifier !== null) {
+        const idStr = String(identifier).trim().toLowerCase();
+        index = (state.cosSales || []).findIndex(s => s && (String(s.billNo || '').trim().toLowerCase() === idStr || String(s.id || '').trim().toLowerCase() === idStr));
+        if (index === -1 && /^\d+$/.test(idStr)) {
+            index = parseInt(idStr, 10);
+        }
+    }
+    const s = state.cosSales[index];
+    if (!s) { alert('Cosmetics bill not found.'); return; }
+    const custName = String(s.customer || s.name || '').trim().toUpperCase();
+    if (custName && typeof window.openCustomerConsolidationCustomer === 'function') {
+        window.openCustomerConsolidationCustomer(encodeURIComponent(custName));
+        if (typeof window.showAppToast === 'function') {
+            window.showAppToast(`Opened ${custName} dues & invoice history (#${s.billNo || 'COS'})`, 'success');
+        }
+        return;
+    }
+    previewCosSaleBill(s);
+}
+
+export const editCosSaleBill = editCosSale;
 
 export function resetCosSalesForm() {
     const form = document.getElementById('cosSalesForm');
@@ -3220,6 +3272,8 @@ if (typeof window !== 'undefined') {
     window.saveCustomer = saveCustomer;
     window.resetCustomerForm = resetCustomerForm;
     window.editCustomerBill = editCustomerBill;
+    window.editCosSale = editCosSale;
+    window.editCosSaleBill = editCosSaleBill;
     window.deleteCurrentEditedBill = deleteCurrentEditedBill;
     window.restorePackageStock = restorePackageStock;
     window.checkAndDeductPackageStock = checkAndDeductPackageStock;
