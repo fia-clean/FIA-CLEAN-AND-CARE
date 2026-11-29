@@ -805,6 +805,7 @@ export function getSnapshotKeys() {
 }
 
 export function createAutomaticLocalBackup() {
+    if (typeof localStorage === 'undefined') return;
     try {
         const now = new Date();
         const todayDate = now.toISOString().slice(0, 10);

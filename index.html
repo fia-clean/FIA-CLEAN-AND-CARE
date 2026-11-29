@@ -7,23 +7,23 @@
     <script type="importmap">
     {
       "imports": {
-        "./modules/app.js": "./modules/app.js?v=52.0.5",
-        "./modules/billing/billing-history.js": "./modules/billing/billing-history.js?v=52.0.5",
-        "./modules/billing/billing.js": "./modules/billing/billing.js?v=52.0.5",
-        "./modules/billing/invoice-preview.js": "./modules/billing/invoice-preview.js?v=52.0.5",
-        "./modules/billing/product-analysis.js": "./modules/billing/product-analysis.js?v=52.0.5",
-        "./modules/core/accounting-engine.js": "./modules/core/accounting-engine.js?v=52.0.5",
-        "./modules/core/auth.js": "./modules/core/auth.js?v=52.0.5",
-        "./modules/core/biometrics.js": "./modules/core/biometrics.js?v=52.0.5",
-        "./modules/core/db.js": "./modules/core/db.js?v=52.0.5",
-        "./modules/core/state.js": "./modules/core/state.js?v=52.0.5",
-        "./modules/customers/customer.js": "./modules/customers/customer.js?v=52.0.5",
-        "./modules/dashboard/dashboard.js": "./modules/dashboard/dashboard.js?v=52.0.5",
-        "./modules/daybook/daybook.js": "./modules/daybook/daybook.js?v=52.0.5",
-        "./modules/dno/dno.js": "./modules/dno/dno.js?v=52.0.5",
-        "./modules/operations/expenses.js": "./modules/operations/expenses.js?v=52.0.5",
-        "./modules/operations/purchases.js": "./modules/operations/purchases.js?v=52.0.5",
-        "./modules/operations/stock.js": "./modules/operations/stock.js?v=52.0.5"
+        "./modules/app.js": "./modules/app.js?v=52.0.6",
+        "./modules/billing/billing-history.js": "./modules/billing/billing-history.js?v=52.0.6",
+        "./modules/billing/billing.js": "./modules/billing/billing.js?v=52.0.6",
+        "./modules/billing/invoice-preview.js": "./modules/billing/invoice-preview.js?v=52.0.6",
+        "./modules/billing/product-analysis.js": "./modules/billing/product-analysis.js?v=52.0.6",
+        "./modules/core/accounting-engine.js": "./modules/core/accounting-engine.js?v=52.0.6",
+        "./modules/core/auth.js": "./modules/core/auth.js?v=52.0.6",
+        "./modules/core/biometrics.js": "./modules/core/biometrics.js?v=52.0.6",
+        "./modules/core/db.js": "./modules/core/db.js?v=52.0.6",
+        "./modules/core/state.js": "./modules/core/state.js?v=52.0.6",
+        "./modules/customers/customer.js": "./modules/customers/customer.js?v=52.0.6",
+        "./modules/dashboard/dashboard.js": "./modules/dashboard/dashboard.js?v=52.0.6",
+        "./modules/daybook/daybook.js": "./modules/daybook/daybook.js?v=52.0.6",
+        "./modules/dno/dno.js": "./modules/dno/dno.js?v=52.0.6",
+        "./modules/operations/expenses.js": "./modules/operations/expenses.js?v=52.0.6",
+        "./modules/operations/purchases.js": "./modules/operations/purchases.js?v=52.0.6",
+        "./modules/operations/stock.js": "./modules/operations/stock.js?v=52.0.6"
       }
     }
     </script>
@@ -38,7 +38,7 @@
     <link rel="apple-touch-icon" href="./apple-touch-icon.png">
     
     <!-- 100% Offline Standalone Stylesheet (Zero latency, Instant Render) -->
-    <link rel="stylesheet" href="./style.css?v=52.0.5">
+    <link rel="stylesheet" href="./style.css?v=52.0.6">
     <script src="./lib/tailwind.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
     
@@ -613,12 +613,15 @@
 
             // Automatic Cache Buster & SW Upgrade on Version Change
             (async function() {
-                var CURRENT_APP_VERSION = '52.0.5';
+                var CURRENT_APP_VERSION = '52.0.6';
                 try {
                     var storedVer = localStorage.getItem('fia_app_version');
-                    if (storedVer && storedVer !== CURRENT_APP_VERSION && !window.location.search.includes('forceUpdate=')) {
+                    var alreadyReloaded = false;
+                    try { alreadyReloaded = sessionStorage.getItem('fia_reloaded_ver') === CURRENT_APP_VERSION; } catch(e) {}
+                    if (storedVer && storedVer !== CURRENT_APP_VERSION && !alreadyReloaded) {
                         console.log('FIA version upgrade detected (' + storedVer + ' -> ' + CURRENT_APP_VERSION + '). Purging caches...');
                         localStorage.setItem('fia_app_version', CURRENT_APP_VERSION);
+                        try { sessionStorage.setItem('fia_reloaded_ver', CURRENT_APP_VERSION); } catch(e) {}
                         if ('caches' in window) {
                             var keys = await caches.keys().catch(function() { return []; });
                             await Promise.all(keys.map(function(k) { return caches.delete(k); })).catch(function() {});
@@ -628,7 +631,8 @@
                             await Promise.all(regs.map(function(r) { return r.unregister(); })).catch(function() {});
                         }
                         await fetch('./index.html', { cache: 'reload' }).catch(function() {});
-                        window.location.replace(window.location.origin + window.location.pathname + '?forceUpdate=' + Date.now());
+                        var baseUrl = window.location.href.split('?')[0].split('#')[0];
+                        window.location.replace(baseUrl + '?forceUpdate=' + Date.now());
                     } else if (!storedVer || storedVer !== CURRENT_APP_VERSION) {
                         localStorage.setItem('fia_app_version', CURRENT_APP_VERSION);
                     }
@@ -637,9 +641,10 @@
 
             // Force App Update & Cache Busting (Available immediately on page boot)
             window.forceAppUpdate = async function() {
-                if (confirm("Load new updates and clear cache?\n\nThis will activate the latest version (v52.0.5) immediately.")) {
+                if (confirm("Load new updates and clear cache?\n\nThis will activate the latest version (v52.0.6) immediately.")) {
                     try {
                         localStorage.removeItem('fia_app_version');
+                        try { sessionStorage.removeItem('fia_reloaded_ver'); } catch(e) {}
                         if ('serviceWorker' in navigator) {
                             var registrations = await navigator.serviceWorker.getRegistrations();
                             for (var i = 0; i < registrations.length; i++) {
@@ -654,14 +659,19 @@
                         }
                         await Promise.all([
                             fetch('./index.html', { cache: 'reload' }),
-                            fetch('./modules/app.js?v=52.0.5', { cache: 'reload' }),
-                            fetch('./modules/customers/customer.js?v=52.0.5', { cache: 'reload' }),
-                            fetch('./modules/dashboard/dashboard.js?v=52.0.5', { cache: 'reload' })
+                            fetch('./style.css?v=52.0.6', { cache: 'reload' }),
+                            fetch('./modules/app.js?v=52.0.6', { cache: 'reload' }),
+                            fetch('./modules/core/accounting-engine.js?v=52.0.6', { cache: 'reload' }),
+                            fetch('./modules/core/state.js?v=52.0.6', { cache: 'reload' }),
+                            fetch('./modules/core/db.js?v=52.0.6', { cache: 'reload' }),
+                            fetch('./modules/customers/customer.js?v=52.0.6', { cache: 'reload' }),
+                            fetch('./modules/dashboard/dashboard.js?v=52.0.6', { cache: 'reload' })
                         ]).catch(function() {});
                     } catch (e) {
                         console.error('Cache clear error:', e);
                     }
-                    window.location.replace(window.location.origin + window.location.pathname + '?forceUpdate=' + Date.now());
+                    var baseUrl = window.location.href.split('?')[0].split('#')[0];
+                    window.location.replace(baseUrl + '?forceUpdate=' + Date.now());
                 }
             };
 
@@ -1010,7 +1020,7 @@
                 </span>
                 <span id="topAppVersionBadge" class="inline-flex items-center gap-1 text-[11px] font-extrabold text-slate-700 bg-white/95 border border-slate-300/90 px-2.5 py-1 rounded-full shadow-2xs whitespace-nowrap shrink-0 cursor-pointer hover:bg-slate-100 transition" onclick="forceAppUpdate()" title="FIA App Version. Tap to check updates / clear cache">
                     <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
-                    <span>v52.0.5</span>
+                    <span>v52.0.6</span>
                 </span>
             </div>
             <!-- Line 2: Quick Action Buttons (Compact 4-Column Grid on Mobile, Flex on Desktop) -->
@@ -3774,7 +3784,7 @@
     <div id="printSection" class="hidden"></div>
 
     <!-- JavaScript Application Logic (Modular ES6 Architecture) -->
-    <script type="module" src="./modules/app.js?v=52.0.5"></script>
+    <script type="module" src="./modules/app.js?v=52.0.6"></script>
 
     <!-- Fast In-App Notification Toast (Non-blocking) -->
     <div id="appToastBanner" class="hidden fixed top-5 left-1/2 -translate-x-1/2 z-[9999999] px-4 py-2.5 rounded-2xl text-xs font-extrabold shadow-2xl transition-all duration-300 pointer-events-none flex items-center gap-2"></div>
@@ -3820,7 +3830,7 @@
 
         if ('serviceWorker' in navigator && (window.location.protocol.startsWith('http') || window.location.protocol.startsWith('https'))) {
             window.addEventListener('load', function() {
-                navigator.serviceWorker.register('./sw.js?v=52.0.5', { updateViaCache: 'none' })
+                navigator.serviceWorker.register('./sw.js?v=52.0.6', { updateViaCache: 'none' })
                     .then(function(reg) {
                         console.log('FIA Service Worker registered, scope:', reg.scope);
                         reg.update();

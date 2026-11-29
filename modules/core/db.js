@@ -20,6 +20,7 @@ import {
 import { round2, normalizeBillRecord } from './accounting-engine.js';
 
 export let lastLocalCloudUpdatedAt = 0;
+export let hasCompletedInitialCloudSync = false;
 
 export function ensureFirebaseAuth() {
     if (!window.FB_AUTH) return Promise.resolve(null);
@@ -37,6 +38,7 @@ export function ensureFirebaseAuth() {
 }
 
 export function updateSyncStatus(connected, customText) {
+    if (typeof document === 'undefined') return;
     const el = document.getElementById('syncStatus');
     const syncBadge = document.getElementById('dashboardSyncBadge');
     const bottomBanner = document.getElementById('offlinePwaBanner');
@@ -674,8 +676,13 @@ export function applyCloudData(data, isRealtimeEvent = false) {
     }
 
     // Detect un-pushed local items or newer timestamps before updating local state
-    const hadPendingFlag = localStorage.getItem('fia_has_pending_sync') === 'true';
+    const hasLS = typeof localStorage !== 'undefined';
+    const hadPendingFlag = hasLS && localStorage.getItem('fia_has_pending_sync') === 'true';
     const localHasAdditions = detectLocalUnsynced(state, data);
+
+    // Mark initial cloud merge active before running normalizeCustomerRecords -> auditAndRepairCustomerBalances
+    hasCompletedInitialCloudSync = true;
+    if (typeof window !== 'undefined') window._fiaInitialCloudSyncDone = true;
 
     // 1. Ingest remote tombstones (strictly excluding customer names and bare bill numbers)
     const remoteDeleted = Array.isArray(data._deletedIds) ? data._deletedIds : (Array.isArray(data._deletedKeys) ? data._deletedKeys : []);
@@ -685,9 +692,11 @@ export function applyCloudData(data, isRealtimeEvent = false) {
             state.deletedRecordIds.add(cleanKey);
         }
     });
-    try {
-        localStorage.setItem('fia_deleted_ids', JSON.stringify(Array.from(state.deletedRecordIds)));
-    } catch(e) {}
+    if (hasLS) {
+        try {
+            localStorage.setItem('fia_deleted_ids', JSON.stringify(Array.from(state.deletedRecordIds)));
+        } catch(e) {}
+    }
 
     // 2. Immediately purge any locally stored items that match tombstones
     state.products = (state.products || []).filter(p => !isItemDeleted(p, 'product'));
@@ -738,7 +747,9 @@ export function applyCloudData(data, isRealtimeEvent = false) {
     // If local device has additions or edits not present in Cloud, immediately auto-push to Cloud!
     if (hadPendingFlag || localHasAdditions) {
         console.log('[Sync Engine] Local additions or updates detected not yet in Cloud. Auto-pushing to Firebase...');
-        localStorage.setItem('fia_has_pending_sync', 'true');
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem('fia_has_pending_sync', 'true');
+        }
         queueAutoPushToFirebase();
     }
 
@@ -875,9 +886,12 @@ export function syncToFirebase() {
     ensureStableTransactionIds();
     saveLocalStateSafely();
     createAutomaticLocalBackup();
-    localStorage.setItem('fia_has_pending_sync', 'true');
+    const hasLS = typeof localStorage !== 'undefined';
+    if (hasLS) {
+        localStorage.setItem('fia_has_pending_sync', 'true');
+    }
 
-    if (!navigator.onLine) {
+    if (typeof navigator === 'undefined' || !navigator.onLine) {
         state.isFirebaseConnected = false;
         updateSyncStatus(false, 'Working under offline mode');
         isSyncing = false;
@@ -916,7 +930,9 @@ export function syncToFirebase() {
     })
     .then(function() {
         lastLocalCloudUpdatedAt = Date.now();
-        localStorage.removeItem('fia_has_pending_sync');
+        if (typeof localStorage !== 'undefined') {
+            localStorage.removeItem('fia_has_pending_sync');
+        }
         state.isFirebaseConnected = true;
         updateSyncStatus(true, 'Cloud Data Synchronized');
         updateBillingFormDisplays();
@@ -949,7 +965,7 @@ export function syncToFirebase() {
             // Still online, network was slow or momentary blip - keep pending flag to auto-retry
             updateSyncStatus(null, 'Syncing to Cloud (Retrying)...');
             setTimeout(() => {
-                if (localStorage.getItem('fia_has_pending_sync') === 'true' && navigator.onLine) {
+                if (typeof localStorage !== 'undefined' && localStorage.getItem('fia_has_pending_sync') === 'true' && navigator.onLine) {
                     syncToFirebase();
                 }
             }, 3000);
@@ -997,6 +1013,13 @@ export function pullFromFirebase() {
                 applyCloudData(data, false);
                 return true;
             } else {
+                hasCompletedInitialCloudSync = true;
+                if (typeof window !== 'undefined') {
+                    window._fiaInitialCloudSyncDone = true;
+                    if (typeof window.auditAndRepairCustomerBalances === 'function') {
+                        try { window.auditAndRepairCustomerBalances(); } catch (e) {}
+                    }
+                }
                 if (state.products.length || state.customers.length || state.cosProducts.length || state.purchases.length) {
                     syncToFirebase();
                 }

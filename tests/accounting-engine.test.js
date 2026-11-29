@@ -18,12 +18,13 @@ import {
     calculateCustomerLedger
 } from '../modules/core/accounting-engine.js';
 import { reconcilePurchase } from '../modules/operations/purchases.js';
-import { normalizePurchases, normalizeCustomerRecords, state } from '../modules/core/state.js';
+import { normalizePurchases, normalizeCustomerRecords, state, markIdDeleted } from '../modules/core/state.js';
 import {
     settleCustomerDuesInState,
     auditAndRepairCustomerBalances,
     getCustomerTotalPendingDue
 } from '../modules/customers/customer.js';
+import { getNextBillNumber } from '../modules/billing/billing.js';
 import { calculateInvoicePreviewBalances } from '../modules/billing/invoice-preview.js';
 import { mergeCustomerBills } from '../modules/core/db.js';
 
@@ -949,6 +950,60 @@ settleCustomerDuesInState({ customerName: 'COCO BAKERY', payAmt: 1035, payDate: 
 auditAndRepairCustomerBalances();
 normalizeCustomerRecords();
 assertEqual(getCustomerTotalPendingDue('COCO BAKERY').totalPending, 0, 'Test 67: Paying 1035 clears adjustment + bill permanently');
+
+// Test 68: Complete Cocos Bakery data loss (0 Cocos bills & 0 profiles) creates 2035 total / 1000 paid / 1035 due record without breaking CLN sequence
+state.customers = [
+    { id: 'other_1', billNo: 'CLN-0150', name: 'OTHER SHOP', date: '2026-11-25', grandTotal: 500, paidAmount: 500, pendingAmount: 0 }
+];
+state.cosSales = [];
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+const cocosZeroLoss = getCustomerTotalPendingDue('COCOS BAKERY');
+assertEqual(cocosZeroLoss.totalPending, 1035, 'Test 68: Full data loss recovery creates COCOS BAKERY record with 1035 pending due');
+const cocosRecBill = state.customers.find(c => c.id === 'cocos_due_recovery_1035');
+assertEqual(cocosRecBill.grandTotal, 2035, 'Test 68: Recovered record grandTotal is 2035');
+assertEqual(cocosRecBill.paidAmount, 1000, 'Test 68: Recovered record paidAmount is 1000');
+assertEqual(cocosRecBill.billNo, 'CLN-ADJ-COCOS', 'Test 68: Recovered record uses non-numeric suffix billNo');
+assertEqual(getNextBillNumber(), 'CLN-0151', 'Test 68: CLN bill sequence continues cleanly from 0150 to 0151');
+settleCustomerDuesInState({ customerName: 'COCOS BAKERY', payAmt: 1035, payDate: '2026-11-29' });
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('COCOS BAKERY').totalPending, 0, 'Test 68: Paying 1035 clears recovered record permanently');
+
+// Test 69: Snapshot & tombstone recovery restores deleted Cocos Bakery bills (2035 pre-payment) and settles 1000 -> 1035 due
+const lsStore = new Map();
+globalThis.localStorage = {
+    getItem: (k) => lsStore.has(k) ? lsStore.get(k) : null,
+    setItem: (k, v) => lsStore.set(k, String(v)),
+    removeItem: (k) => lsStore.delete(k),
+    key: (i) => Array.from(lsStore.keys())[i] ?? null,
+    get length() { return lsStore.size; }
+};
+lsStore.set('fia_snapshot_keys', JSON.stringify(['fia_snap_2026-11-27']));
+lsStore.set('fia_snap_2026-11-27', JSON.stringify({
+    snapshotDate: '2026-11-27',
+    createdAt: '2026-11-27T20:00:00.000Z',
+    data: {
+        customers: [
+            { id: 'cocos_snap_1', billNo: 'CLN-0201', name: 'COCOS BAKERY', phone: '9876543210', date: '2026-11-10', grandTotal: 1000, paidAmount: 0, pendingAmount: 1000 },
+            { id: 'cocos_snap_2', billNo: 'CLN-0202', name: 'COCOS BAKERY', phone: '9876543210', date: '2026-11-18', grandTotal: 485, paidAmount: 0, pendingAmount: 485 },
+            { id: 'cocos_snap_3', billNo: 'CLN-0203', name: 'COCOS BAKERY', phone: '9876543210', date: '2026-11-25', grandTotal: 550, paidAmount: 0, pendingAmount: 550 }
+        ],
+        cosSales: []
+    }
+}));
+state.customers = [];
+state.cosSales = [];
+markIdDeleted('cocos_snap_1');
+markIdDeleted('cocos_snap_2');
+markIdDeleted('cocos_snap_3');
+auditAndRepairCustomerBalances();
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('COCOS BAKERY').totalPending, 1035, 'Test 69: Snapshot recovery restores deleted bills and settles 1000 to leave exact 1035 due');
+assertEqual(state.customers.filter(c => c.name === 'COCOS BAKERY' && c.billNo).length, 3, 'Test 69: All 3 original Cocos Bakery bills recovered from snapshot');
+assertEqual(state.deletedRecordIds.has('cocos_snap_1'), false, 'Test 69: Tombstone removed for recovered bill');
+delete globalThis.localStorage;
+state.deletedRecordIds.clear();
 
 // Reset test state
 state.customers = [];

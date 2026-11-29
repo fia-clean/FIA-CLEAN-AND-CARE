@@ -10,13 +10,15 @@ import {
     saveLocalStateSafely,
     isCustItemDeleted,
     getTodayDateString,
+    getYesterdayDateString,
+    getSnapshotKeys,
     formatDateDDMMYYYY,
     dateSortValue,
     money,
     toTitleCase,
     generateUniqueRecordId
 } from '../core/state.js';
-import { syncToFirebase } from '../core/db.js';
+import { syncToFirebase, hasCompletedInitialCloudSync } from '../core/db.js';
 import { normalizeCosSale } from '../billing/billing-history.js';
 import { previewBill, previewCosSaleBill } from '../billing/invoice-preview.js';
 import {
@@ -657,26 +659,180 @@ export function auditAndRepairCustomerBalances() {
         });
     });
 
-    // One-time, strictly idempotent recovery for Cocos Bakery's ₹1035 pending due
-    // (handles ₹550 partial wipe, ₹0 full wipe, shortfall adjustment, and cleans bogus settlement history).
-    // Once _repairedBalance1035v3 is stamped (synced to Firebase), this NEVER runs again.
+    // One-time, strictly idempotent recovery for Cocos Bakery's data & ₹1035 pending due
+    // (recovers lost bills from local snapshots/tombstones, handles ₹2035 - ₹1000 = ₹1035,
+    // handles ₹550 partial wipe, ₹0 full wipe, shortfall adjustment, or missing record creation).
+    // Once _repairedBalance1035v4 is stamped (synced to Firebase), this NEVER runs again.
+    const waitingForInitialCloudPull = (typeof window !== 'undefined') &&
+        Boolean(window.FB_DB) &&
+        (typeof navigator !== 'undefined' && navigator.onLine) &&
+        !hasCompletedInitialCloudSync &&
+        !window._fiaInitialCloudSyncDone;
+
     try {
         const isCocosName = (n) => {
             const up = String(n || '').trim().toUpperCase();
+            if (!up) return false;
             const stripped = up.replace(/[^A-Z0-9\u0D00-\u0D7F]/g, '');
             return up.includes('COCOS') || up.includes("COCO'S") || up.includes('COCO BAK') ||
-                up.includes('KOKOS') || up.includes('KOKKOS') || up.includes('കോക്കോസ്') ||
+                up.includes('KOKOS') || up.includes('KOKKOS') || up.includes('KOCOS') ||
+                up.includes('കോക്കോസ്') || up.includes('കോക്കോ') ||
                 stripped.includes('COCOS') || stripped.includes('COCOBAK') ||
-                stripped.includes('KOKOS') || stripped.includes('കോക്കോസ്');
+                stripped.includes('KOKOS') || stripped.includes('KOCOS') ||
+                stripped.includes('കോക്കോസ്') || stripped.includes('കോക്കോ') ||
+                /\bCOCO\b/.test(up);
         };
-        const cocosBills = [
+
+        const collectCocosBills = () => [
             ...(state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && (c.billNo || Number(c.grandTotal || c.netTotal || c.total || 0) > 0.001) && isCocosName(c.name || c.customer)),
             ...(state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && (s.billNo || Number(s.grandTotal || s.netTotal || s.total || 0) > 0.001) && isCocosName(s.customer || s.name))
         ].sort(compareBillsChronological);
-        const cocosProfiles = (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.billNo && isCocosName(c.name || c.customer));
 
-        const alreadyRepairedV3 = cocosBills.some(b => b && b._repairedBalance1035v3 === true);
-        if (!alreadyRepairedV3 && (cocosBills.length > 0 || cocosProfiles.length > 0)) {
+        const collectCocosProfiles = () => (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.billNo && isCocosName(c.name || c.customer));
+
+        let cocosBills = collectCocosBills();
+        let cocosProfiles = collectCocosProfiles();
+
+        // If a temporary synthetic recovery bill coexists with newly pulled real Cocos bills not yet v4-repaired, remove the temporary synthetic bill so real bills reconcile cleanly
+        const realCocosBills = cocosBills.filter(b => b.id !== 'cocos_due_recovery_1035');
+        if (realCocosBills.length > 0 && !realCocosBills.some(b => b._repairedBalance1035v4 === true)) {
+            const synIdx = (state.customers || []).findIndex(c => c && c.id === 'cocos_due_recovery_1035');
+            if (synIdx !== -1) {
+                state.customers.splice(synIdx, 1);
+                cocosBills = collectCocosBills();
+                modified = true;
+            }
+        }
+
+        const alreadyRepairedV4 = cocosBills.some(b => b && b._repairedBalance1035v4 === true);
+        if (!alreadyRepairedV4) {
+            const nowTs = Date.now();
+            const unmarkCocosRecord = (rec, rawName) => {
+                if (!rec) return;
+                if (rec._deleted) delete rec._deleted;
+                if (rec.id) unmarkIdDeleted(rec.id);
+                const cleanN = String(rawName || rec.name || rec.customer || '').trim().toLowerCase();
+                if (cleanN) {
+                    unmarkIdDeleted('custname_' + cleanN);
+                    unmarkIdDeleted('custname_' + cleanN.replace(/\s+/g, ''));
+                }
+            };
+
+            // Step 1: Un-tombstone any soft-deleted Cocos records already in memory
+            (state.customers || []).forEach(c => {
+                if (c && c._deleted && isCocosName(c.name || c.customer)) {
+                    unmarkCocosRecord(c, c.name || c.customer);
+                    c.savedAt = nowTs;
+                    modified = true;
+                }
+            });
+            (state.cosSales || []).forEach(s => {
+                if (s && s._deleted && isCocosName(s.customer || s.name)) {
+                    unmarkCocosRecord(s, s.customer || s.name);
+                    s.savedAt = nowTs;
+                    modified = true;
+                }
+            });
+
+            cocosBills = collectCocosBills();
+            cocosProfiles = collectCocosProfiles();
+
+            // Step 2: If Cocos bills are missing, recover lost records from localStorage snapshots/backups
+            if (cocosBills.filter(b => b.id !== 'cocos_due_recovery_1035').length === 0 && typeof localStorage !== 'undefined') {
+                const candidateSources = [];
+                const seenKeys = new Set();
+                const addCandidate = (parsed, sortStamp) => {
+                    const d = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+                    if (!d || typeof d !== 'object') return;
+                    const custs = (Array.isArray(d.customers) ? d.customers : []).filter(c => c && !c.isCancelled && c.status !== 'cancelled' && isCocosName(c.name || c.customer));
+                    const cos = (Array.isArray(d.cosSales) ? d.cosSales : []).filter(s => s && !s.isCancelled && s.status !== 'cancelled' && isCocosName(s.customer || s.name));
+                    const realBillCount =
+                        custs.filter(c => c.id !== 'cocos_due_recovery_1035' && (c.billNo || Number(c.grandTotal || c.netTotal || c.total || 0) > 0.001)).length +
+                        cos.filter(s => s.id !== 'cocos_due_recovery_1035' && (s.billNo || Number(s.grandTotal || s.netTotal || s.total || 0) > 0.001)).length;
+                    if (custs.length > 0 || cos.length > 0) {
+                        candidateSources.push({ custs, cos, realBillCount, sortStamp: String(sortStamp || '') });
+                    }
+                };
+
+                try {
+                    const latestStr = localStorage.getItem('fia_auto_backup_latest');
+                    if (latestStr) {
+                        const p = JSON.parse(latestStr);
+                        addCandidate(p, p?.createdAt || '9999');
+                    }
+                } catch (e) {}
+
+                const snapKeys = [...getSnapshotKeys()];
+                try {
+                    for (let i = 0; i < localStorage.length; i++) {
+                        const k = localStorage.key(i);
+                        if (k && k.startsWith('fia_snap_') && !snapKeys.includes(k)) {
+                            snapKeys.push(k);
+                        }
+                    }
+                } catch (e) {}
+
+                snapKeys.forEach(sk => {
+                    if (!sk || seenKeys.has(sk)) return;
+                    seenKeys.add(sk);
+                    try {
+                        const raw = localStorage.getItem(sk);
+                        if (raw) {
+                            const p = JSON.parse(raw);
+                            addCandidate(p, p?.createdAt || p?.snapshotDate || sk);
+                        }
+                    } catch (e) {}
+                });
+
+                try {
+                    const rawCust = JSON.parse(localStorage.getItem('fia_customers') || '[]');
+                    const rawCos = JSON.parse(localStorage.getItem('fia_cossales') || '[]');
+                    addCandidate({ customers: rawCust, cosSales: rawCos }, '9998');
+                } catch (e) {}
+
+                if (candidateSources.length > 0) {
+                    candidateSources.sort((a, b) => {
+                        if (b.realBillCount !== a.realBillCount) return b.realBillCount - a.realBillCount;
+                        return b.sortStamp.localeCompare(a.sortStamp);
+                    });
+                    const best = candidateSources[0];
+                    const existingCustKeys = new Set(
+                        (state.customers || []).filter(Boolean).map(c => c.id ? `id:${String(c.id).toLowerCase()}` : (c.billNo ? `bill:${String(c.billNo).toUpperCase()}` : `prof:${String(c.name || '').trim().toUpperCase()}`))
+                    );
+                    best.custs.forEach(orig => {
+                        if (!orig) return;
+                        const clone = JSON.parse(JSON.stringify(orig));
+                        unmarkCocosRecord(clone, clone.name || clone.customer);
+                        const k = clone.id ? `id:${String(clone.id).toLowerCase()}` : (clone.billNo ? `bill:${String(clone.billNo).toUpperCase()}` : `prof:${String(clone.name || '').trim().toUpperCase()}`);
+                        if (!existingCustKeys.has(k)) {
+                            clone.savedAt = nowTs;
+                            state.customers.push(clone);
+                            existingCustKeys.add(k);
+                            modified = true;
+                        }
+                    });
+                    if (Array.isArray(state.cosSales) && best.cos.length > 0) {
+                        const existingCosKeys = new Set(
+                            state.cosSales.filter(Boolean).map(s => s.id ? `id:${String(s.id).toLowerCase()}` : `bill:${String(s.billNo || '').toUpperCase()}`)
+                        );
+                        best.cos.forEach(orig => {
+                            if (!orig) return;
+                            const clone = JSON.parse(JSON.stringify(orig));
+                            unmarkCocosRecord(clone, clone.customer || clone.name);
+                            const k = clone.id ? `id:${String(clone.id).toLowerCase()}` : `bill:${String(clone.billNo || '').toUpperCase()}`;
+                            if (!existingCosKeys.has(k)) {
+                                clone.savedAt = nowTs;
+                                state.cosSales.push(clone);
+                                existingCosKeys.add(k);
+                                modified = true;
+                            }
+                        });
+                    }
+                    cocosBills = collectCocosBills();
+                    cocosProfiles = collectCocosProfiles();
+                }
+            }
+
             const sanitizeRepairedPaymentHistory = (rec, maxPaidAllowed) => {
                 if (!Array.isArray(rec.paymentHistory) || rec.paymentHistory.length === 0) return;
                 const getSum = (arr) => round2(arr.reduce((s, p) => s + Number(p?.amount || 0), 0));
@@ -701,20 +857,44 @@ export function auditAndRepairCustomerBalances() {
                 }
             };
 
-            const currentTotalPending = round2(cocosBills.reduce((sum, b) => sum + normalizeBillRecord(b).pendingAmount, 0));
-            const nowTs = Date.now();
+            const stampV4All = () => {
+                cocosBills.forEach(b => {
+                    if (b && b._repairedBalance1035v4 !== true) {
+                        b._repairedBalance1035v4 = true;
+                        b.savedAt = nowTs;
+                    }
+                });
+            };
 
-            if (Math.abs(currentTotalPending - 1035) <= 0.01 && cocosBills.length > 0) {
+            const currentTotalPending = round2(cocosBills.reduce((sum, b) => sum + normalizeBillRecord(b).pendingAmount, 0));
+
+            if (cocosBills.length > 0 && Math.abs(currentTotalPending - 1035) <= 0.01) {
                 cocosBills.forEach(rec => {
                     const norm = normalizeBillRecord(rec);
                     if (norm.pendingAmount > 0.001) {
                         sanitizeRepairedPaymentHistory(rec, norm.paidAmount);
                     }
                 });
-                cocosBills[0]._repairedBalance1035v3 = true;
-                cocosBills[0].savedAt = nowTs;
+                stampV4All();
                 modified = true;
-            } else if (currentTotalPending < 1035 - 0.01) {
+            } else if (cocosBills.length > 0 && currentTotalPending > 1035 + 0.01) {
+                // Recovered pre-payment state (e.g. ₹2035 pending before the ₹1000 lump sum payment)
+                const excessToSettle = round2(currentTotalPending - 1035);
+                const unpaidTargets = cocosBills.filter(b => normalizeBillRecord(b).pendingAmount > 0.001);
+                if (unpaidTargets.length > 0) {
+                    allocatePaymentFIFO({
+                        excessCash: excessToSettle,
+                        unpaidBills: unpaidTargets,
+                        settlingBillNo: '',
+                        paymentDate: getYesterdayDateString(),
+                        paymentMode: 'Cash',
+                        note: 'One-time lump sum settlement (Recovered)',
+                        idGenerator: generateUniqueRecordId
+                    });
+                    stampV4All();
+                    modified = true;
+                }
+            } else if (cocosBills.length > 0 && currentTotalPending < 1035 - 0.01) {
                 let toRestore = round2(1035 - currentTotalPending);
                 const recoverable = cocosBills.filter(b => {
                     const norm = normalizeBillRecord(b);
@@ -728,7 +908,7 @@ export function auditAndRepairCustomerBalances() {
                     const histSum = Array.isArray(b.paymentHistory)
                         ? round2(b.paymentHistory.reduce((s, p) => s + Number(p?.amount || 0), 0))
                         : 0;
-                    return b._repairedBalance1035 === true || b._repairedBalance1035v2 === true || Number(b.previousDueSettled || 0) > 0.001 || hasAutoBillNote || histSum < norm.collectibleTotal - 0.01;
+                    return b._repairedBalance1035 === true || b._repairedBalance1035v2 === true || b._repairedBalance1035v3 === true || Number(b.previousDueSettled || 0) > 0.001 || hasAutoBillNote || histSum < norm.collectibleTotal - 0.01;
                 });
                 const otherCandidates = recoverable.filter(b => !priorityCandidates.includes(b)).reverse();
                 const reversedPriority = priorityCandidates.slice().reverse();
@@ -761,26 +941,37 @@ export function auditAndRepairCustomerBalances() {
                         rec._repairedBalance1035 = true;
                         rec._repairedBalance1035v2 = true;
                         rec._repairedBalance1035v3 = true;
+                        rec._repairedBalance1035v4 = true;
                         rec.savedAt = nowTs;
                         toRestore = round2(toRestore - portion);
                         modified = true;
                     }
                 }
 
-                // Fallback if total collectible across remaining active bills was < 1035 (e.g. older bill removed/unbilled opening due)
+                // Fallback if total collectible across remaining active bills was < 1035 (e.g. older bills lost/removed)
                 if (toRestore > 0.01) {
                     const refRecord = cocosBills[cocosBills.length - 1] || cocosProfiles[0] || {};
                     const canonicalName = String(refRecord.name || refRecord.customer || 'COCOS BAKERY').trim().toUpperCase();
                     const canonicalPhone = String(refRecord.phone || '').trim();
+                    unmarkCocosRecord({ id: 'cocos_due_recovery_1035' }, canonicalName);
                     const adjBill = {
                         id: 'cocos_due_recovery_1035',
-                        billNo: 'CLN-ADJ-1035',
+                        billNo: 'CLN-ADJ-COCOS',
                         name: canonicalName,
                         phone: canonicalPhone,
-                        date: getTodayDateString(),
+                        date: getYesterdayDateString(),
                         saleType: 'Retail',
                         paymentMode: 'Credit',
-                        items: [{ name: 'Previous Pending Balance Recovery', qty: 1, rate: toRestore, total: toRestore }],
+                        items: [{
+                            productName: 'Previous Pending Balance Recovery',
+                            qty: 1,
+                            unitType: 'General',
+                            numberOfUnits: 1,
+                            rate: toRestore,
+                            total: toRestore
+                        }],
+                        subTotal: toRestore,
+                        discount: 0,
                         grandTotal: toRestore,
                         paidAmount: 0,
                         paid: 0,
@@ -793,16 +984,83 @@ export function auditAndRepairCustomerBalances() {
                         _repairedBalance1035: true,
                         _repairedBalance1035v2: true,
                         _repairedBalance1035v3: true,
+                        _repairedBalance1035v4: true,
                         savedAt: nowTs,
                         createdAt: nowTs
                     };
                     state.customers.push(adjBill);
-                    modified = true;
-                } else if (cocosBills.length > 0 && !cocosBills.some(b => b._repairedBalance1035v3 === true)) {
-                    cocosBills[0]._repairedBalance1035v3 = true;
-                    cocosBills[0].savedAt = nowTs;
+                    cocosBills.push(adjBill);
                     modified = true;
                 }
+                stampV4All();
+            } else if (cocosBills.length === 0 && !waitingForInitialCloudPull) {
+                // ALL Cocos Bakery bills were lost and none existed in local snapshots or cloud:
+                // Recover profile + create the corrected ₹2035 total / ₹1000 paid / ₹1035 due record
+                const refRecord = cocosProfiles[0] || {};
+                const canonicalName = String(refRecord.name || refRecord.customer || 'COCOS BAKERY').trim().toUpperCase();
+                const canonicalPhone = String(refRecord.phone || '').trim();
+                const recoveryDate = getYesterdayDateString();
+
+                if (cocosProfiles.length === 0) {
+                    unmarkCocosRecord({ id: 'cust_cocos_bakery_profile' }, canonicalName);
+                    state.customers.push({
+                        id: 'cust_cocos_bakery_profile',
+                        name: canonicalName,
+                        phone: canonicalPhone,
+                        items: [],
+                        grandTotal: 0,
+                        paidAmount: 0,
+                        pendingAmount: 0,
+                        date: recoveryDate,
+                        savedAt: nowTs
+                    });
+                }
+
+                unmarkCocosRecord({ id: 'cocos_due_recovery_1035' }, canonicalName);
+                const recoveredBill = {
+                    id: 'cocos_due_recovery_1035',
+                    billNo: 'CLN-ADJ-COCOS',
+                    name: canonicalName,
+                    phone: canonicalPhone,
+                    date: recoveryDate,
+                    saleType: 'Retail',
+                    paymentMode: 'Cash',
+                    items: [{
+                        productName: 'Consolidated Balance (Total ₹2035 - Paid ₹1000)',
+                        qty: 1,
+                        unitType: 'General',
+                        numberOfUnits: 1,
+                        rate: 2035,
+                        total: 2035
+                    }],
+                    subTotal: 2035,
+                    discount: 0,
+                    grandTotal: 2035,
+                    paidAmount: 1000,
+                    paid: 1000,
+                    pendingAmount: 1035,
+                    balance: 1035,
+                    previousDue: 0,
+                    previousDueSettled: 0,
+                    totalReceived: 1000,
+                    paymentHistory: [{
+                        id: 'pay_cocos_recovery_1000',
+                        date: recoveryDate,
+                        amount: 1000,
+                        paymentMode: 'Cash',
+                        note: 'One-time lump sum payment (Recovered)',
+                        timestamp: nowTs
+                    }],
+                    _editedPaymentResetAt: nowTs,
+                    _repairedBalance1035: true,
+                    _repairedBalance1035v2: true,
+                    _repairedBalance1035v3: true,
+                    _repairedBalance1035v4: true,
+                    savedAt: nowTs,
+                    createdAt: nowTs
+                };
+                state.customers.push(recoveredBill);
+                modified = true;
             }
         }
     } catch (cocosErr) {
@@ -811,7 +1069,7 @@ export function auditAndRepairCustomerBalances() {
 
     if (modified) {
         saveLocalStateSafely();
-        if (typeof syncToFirebase === 'function') {
+        if (!waitingForInitialCloudPull && typeof syncToFirebase === 'function') {
             try {
                 syncToFirebase();
             } catch (fbErr) {
