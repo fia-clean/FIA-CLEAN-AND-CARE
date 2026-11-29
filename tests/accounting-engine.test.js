@@ -1005,6 +1005,20 @@ assertEqual(state.deletedRecordIds.has('cocos_snap_1'), false, 'Test 69: Tombsto
 delete globalThis.localStorage;
 state.deletedRecordIds.clear();
 
+// Test 70: COCO BACKERY spelling and forceLocalRecovery inside Due List flow
+state.customers = [
+    { id: 'cb_1', billNo: 'CLN-0310', name: 'COCO BACKERY', date: '2026-11-22', grandTotal: 550, paidAmount: 550, pendingAmount: 0 }
+];
+state.cosSales = [];
+globalThis.window = { FB_DB: {}, _fiaAppBootTime: Date.now() };
+globalThis.navigator = { onLine: true };
+auditAndRepairCustomerBalances({ forceLocalRecovery: true });
+normalizeCustomerRecords();
+const dueSummaryCocoBackery = computeCustomerPendingSummary({ customers: state.customers, cosSales: state.cosSales });
+assertEqual(dueSummaryCocoBackery.totalPending, 1035, 'Test 70: COCO BACKERY appears in Due List with 1035 pending even before cloud pull settles');
+delete globalThis.window;
+delete globalThis.navigator;
+
 // Reset test state
 state.customers = [];
 state.cosSales = [];

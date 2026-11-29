@@ -21,6 +21,7 @@ import { round2, normalizeBillRecord } from './accounting-engine.js';
 
 export let lastLocalCloudUpdatedAt = 0;
 export let hasCompletedInitialCloudSync = false;
+export let hasSettledInitialPull = false;
 
 export function ensureFirebaseAuth() {
     if (!window.FB_AUTH) return Promise.resolve(null);
@@ -682,7 +683,11 @@ export function applyCloudData(data, isRealtimeEvent = false) {
 
     // Mark initial cloud merge active before running normalizeCustomerRecords -> auditAndRepairCustomerBalances
     hasCompletedInitialCloudSync = true;
-    if (typeof window !== 'undefined') window._fiaInitialCloudSyncDone = true;
+    hasSettledInitialPull = true;
+    if (typeof window !== 'undefined') {
+        window._fiaInitialCloudSyncDone = true;
+        window._fiaInitialCloudPullSettled = true;
+    }
 
     // 1. Ingest remote tombstones (strictly excluding customer names and bare bill numbers)
     const remoteDeleted = Array.isArray(data._deletedIds) ? data._deletedIds : (Array.isArray(data._deletedKeys) ? data._deletedKeys : []);
@@ -982,9 +987,23 @@ export function syncToFirebase() {
 }
 
 export function pullFromFirebase() {
+    const markPullSettled = () => {
+        hasSettledInitialPull = true;
+        if (typeof window !== 'undefined') {
+            window._fiaInitialCloudPullSettled = true;
+            if (typeof window.auditAndRepairCustomerBalances === 'function') {
+                try { window.auditAndRepairCustomerBalances(); } catch (e) {}
+            }
+            if (typeof window.renderAll === 'function') {
+                try { window.renderAll(); } catch (e) {}
+            }
+        }
+    };
+
     if (!navigator.onLine) {
         state.isFirebaseConnected = false;
         updateSyncStatus(false, 'Working under offline mode');
+        markPullSettled();
         return Promise.resolve(false);
     }
 
@@ -1000,7 +1019,10 @@ export function pullFromFirebase() {
         if (errStr.includes('PERMISSION') || errStr.includes('AUTH')) {
             throw err;
         }
-        if (!window.FB_DB) return false;
+        if (!window.FB_DB) {
+            markPullSettled();
+            return false;
+        }
         const authReady = ensureFirebaseAuth ? ensureFirebaseAuth().catch(() => null) : Promise.resolve(null);
         return authReady.then(() => {
             const pullPromise = window.FB_DB.ref('fia_data').once('value');
@@ -1014,8 +1036,10 @@ export function pullFromFirebase() {
                 return true;
             } else {
                 hasCompletedInitialCloudSync = true;
+                hasSettledInitialPull = true;
                 if (typeof window !== 'undefined') {
                     window._fiaInitialCloudSyncDone = true;
+                    window._fiaInitialCloudPullSettled = true;
                     if (typeof window.auditAndRepairCustomerBalances === 'function') {
                         try { window.auditAndRepairCustomerBalances(); } catch (e) {}
                     }
@@ -1039,23 +1063,28 @@ export function pullFromFirebase() {
                         return pullFromFirebase();
                     } else {
                         updateSyncStatus(false, 'Cloud Auth Required • Tap Settings');
+                        markPullSettled();
                         return false;
                     }
                 }).catch(() => {
                     updateSyncStatus(false, 'Cloud Auth Required • Tap Settings');
+                    markPullSettled();
                     return false;
                 });
             } else {
                 updateSyncStatus(false, 'Cloud Auth Required • Tap Settings');
+                markPullSettled();
                 return false;
             }
         } else if (!navigator.onLine) {
             state.isFirebaseConnected = false;
             updateSyncStatus(false, 'Working under offline mode');
+            markPullSettled();
             return false;
         } else {
             console.log('[Sync Engine] Pull latency or network notice:', error);
             updateSyncStatus(null, 'Connecting to Cloud Database...');
+            markPullSettled();
             return false;
         }
     });

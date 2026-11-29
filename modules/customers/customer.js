@@ -18,7 +18,12 @@ import {
     toTitleCase,
     generateUniqueRecordId
 } from '../core/state.js';
-import { syncToFirebase, hasCompletedInitialCloudSync } from '../core/db.js';
+import { syncToFirebase, hasCompletedInitialCloudSync, hasSettledInitialPull } from '../core/db.js';
+
+const MODULE_BOOT_TS = Date.now();
+if (typeof window !== 'undefined' && !window._fiaAppBootTime) {
+    window._fiaAppBootTime = MODULE_BOOT_TS;
+}
 import { normalizeCosSale } from '../billing/billing-history.js';
 import { previewBill, previewCosSaleBill } from '../billing/invoice-preview.js';
 import {
@@ -574,9 +579,10 @@ export function getCustomerTotalPendingDue(custName, excludeBillId = null) {
     });
 }
 
-export function auditAndRepairCustomerBalances() {
+export function auditAndRepairCustomerBalances(options = {}) {
     if (!Array.isArray(state.customers)) return false;
     let modified = false;
+    const forceLocalRecovery = Boolean(options && options.forceLocalRecovery);
 
     const allNames = new Set();
     state.customers.forEach(c => {
@@ -663,32 +669,37 @@ export function auditAndRepairCustomerBalances() {
     // (recovers lost bills from local snapshots/tombstones, handles ₹2035 - ₹1000 = ₹1035,
     // handles ₹550 partial wipe, ₹0 full wipe, shortfall adjustment, or missing record creation).
     // Once _repairedBalance1035v4 is stamped (synced to Firebase), this NEVER runs again.
-    const waitingForInitialCloudPull = (typeof window !== 'undefined') &&
+    const bootElapsedMs = (typeof window !== 'undefined') ? (Date.now() - (window._fiaAppBootTime || MODULE_BOOT_TS)) : 999999;
+    const waitingForInitialCloudPull = !forceLocalRecovery &&
+        (typeof window !== 'undefined') &&
         Boolean(window.FB_DB) &&
         (typeof navigator !== 'undefined' && navigator.onLine) &&
         !hasCompletedInitialCloudSync &&
-        !window._fiaInitialCloudSyncDone;
+        !hasSettledInitialPull &&
+        !window._fiaInitialCloudSyncDone &&
+        !window._fiaInitialCloudPullSettled &&
+        bootElapsedMs < 3500;
 
     try {
         const isCocosName = (n) => {
             const up = String(n || '').trim().toUpperCase();
             if (!up) return false;
             const stripped = up.replace(/[^A-Z0-9\u0D00-\u0D7F]/g, '');
-            return up.includes('COCOS') || up.includes("COCO'S") || up.includes('COCO BAK') ||
+            return up.includes('COCOS') || up.includes("COCO'S") || up.includes('COCO BAK') || up.includes('COCO BACK') ||
                 up.includes('KOKOS') || up.includes('KOKKOS') || up.includes('KOCOS') ||
                 up.includes('കോക്കോസ്') || up.includes('കോക്കോ') ||
-                stripped.includes('COCOS') || stripped.includes('COCOBAK') ||
+                stripped.includes('COCOS') || stripped.includes('COCOBAK') || stripped.includes('COCOBACK') ||
                 stripped.includes('KOKOS') || stripped.includes('KOCOS') ||
                 stripped.includes('കോക്കോസ്') || stripped.includes('കോക്കോ') ||
                 /\bCOCO\b/.test(up);
         };
 
         const collectCocosBills = () => [
-            ...(state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && (c.billNo || Number(c.grandTotal || c.netTotal || c.total || 0) > 0.001) && isCocosName(c.name || c.customer)),
-            ...(state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && (s.billNo || Number(s.grandTotal || s.netTotal || s.total || 0) > 0.001) && isCocosName(s.customer || s.name))
+            ...(state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.isCancelled && c.status !== 'cancelled' && (c.billNo || Number(c.grandTotal || c.netTotal || c.total || 0) > 0.001) && isCocosName(c.name || c.customer || c.customerName || c.clientName)),
+            ...(state.cosSales || []).filter(s => s && !isCustItemDeleted(s) && !s.isCancelled && s.status !== 'cancelled' && (s.billNo || Number(s.grandTotal || s.netTotal || s.total || 0) > 0.001) && isCocosName(s.customer || s.name || s.customerName || s.clientName))
         ].sort(compareBillsChronological);
 
-        const collectCocosProfiles = () => (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.billNo && isCocosName(c.name || c.customer));
+        const collectCocosProfiles = () => (state.customers || []).filter(c => c && !isCustItemDeleted(c) && !c.billNo && isCocosName(c.name || c.customer || c.customerName || c.clientName));
 
         let cocosBills = collectCocosBills();
         let cocosProfiles = collectCocosProfiles();
@@ -1069,7 +1080,8 @@ export function auditAndRepairCustomerBalances() {
 
     if (modified) {
         saveLocalStateSafely();
-        if (!waitingForInitialCloudPull && typeof syncToFirebase === 'function') {
+        const cloudSyncReady = (typeof window === 'undefined') || !window.FB_DB || hasCompletedInitialCloudSync || Boolean(window._fiaInitialCloudSyncDone);
+        if (cloudSyncReady && typeof syncToFirebase === 'function') {
             try {
                 syncToFirebase();
             } catch (fbErr) {

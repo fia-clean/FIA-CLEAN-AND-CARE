@@ -130,7 +130,7 @@ export function openDueAmountList() {
     pushDashboardModalState('dueAmount');
     if (typeof window.auditAndRepairCustomerBalances === 'function') {
         try {
-            window.auditAndRepairCustomerBalances();
+            window.auditAndRepairCustomerBalances({ forceLocalRecovery: true });
         } catch (e) {
             console.warn('auditAndRepairCustomerBalances error in openDueAmountList:', e);
         }
@@ -232,7 +232,7 @@ export function renderDueAmountList() {
 
     if (typeof window.auditAndRepairCustomerBalances === 'function') {
         try {
-            window.auditAndRepairCustomerBalances();
+            window.auditAndRepairCustomerBalances({ forceLocalRecovery: true });
         } catch (e) {
             console.warn('auditAndRepairCustomerBalances in renderDueAmountList:', e);
         }
