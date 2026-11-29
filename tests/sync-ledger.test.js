@@ -22,6 +22,7 @@ import {
     getRecordCloudKey,
     normalizeCloudSnapshotToCollections,
     buildPerRecordDeltaPatch,
+    mergeCustomerBills,
     applyCloudData,
     syncToFirebase,
     ensureDailyCloudBackup
@@ -205,6 +206,16 @@ const secondBackupOk = await ensureDailyCloudBackup(null, {
 assertEqual(secondBackupOk, true, 'Second daily backup check succeeds without error');
 assertEqual(cloudBackups['daily_2026-11-29'].marker, 'immutable', 'Existing daily backup is never overwritten');
 assertEqual(cloudBackups['daily_2026-11-29'].createdAt, firstCreatedAt, 'Original snapshot timestamp preserved');
+
+// 8. Concurrent Merge Never Double-Counts Initial Paid Amount
+console.log('\n--- GROUP 8: Non-Double-Count Payment Merge Guard ---');
+resetTestState();
+const noDoubleCount = mergeCustomerBills(
+    [{ id: 'b_0129', billNo: 'CLN-0129', name: 'COCOS BACKERY', grandTotal: 550, paidAmount: 65, pendingAmount: 485, savedAt: 2000, paymentHistory: [] }],
+    [{ id: 'b_0129', billNo: 'CLN-0129', name: 'COCOS BACKERY', grandTotal: 550, paidAmount: 65, pendingAmount: 485, savedAt: 1500, paymentHistory: [{ id: 'p_init_65', amount: 65, timestamp: 1500 }] }]
+);
+assertEqual(noDoubleCount[0].paidAmount, 65, 'Does not double-count initial 65 paid when loser paymentHistory mirrors winner paidAmount');
+assertEqual(noDoubleCount[0].pendingAmount, 485, 'Pending stays 485 without false reduction to 420');
 
 console.log('\n----------------------------------------------------------------');
 console.log(`Passed: ${passed} | Failed: ${failed}`);

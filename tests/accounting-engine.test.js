@@ -1037,6 +1037,25 @@ const cln140 = state.customers.find(c => c.billNo === 'CLN-0140');
 assertEqual(cln140.pendingAmount, 240, 'Test 71: CLN-0140 restored to 240 pending (240 + 485 + 310 = 1035)');
 state.deletedRecordIds.clear();
 
+// Test 72: Exact v53.0.0 Cocos Bakery 970 scenario (0140=550 due + 0129=130 paid/420 due, with v5 stamp) restores 0129 to 65 paid / 485 due = 1035 total
+state.customers = [
+    { id: 'c_b5', billNo: 'CLN-0005', name: 'COCOS BACKERY', date: '2026-09-27', grandTotal: 710, paidAmount: 710, pendingAmount: 0, _repairedBalance1035v5: true },
+    { id: 'c_b68', billNo: 'CLN-0068', name: 'COCOS BACKERY', date: '2026-10-26', grandTotal: 365, paidAmount: 365, pendingAmount: 0, _repairedBalance1035v5: true },
+    { id: 'c_b129', billNo: 'CLN-0129', name: 'COCOS BACKERY', date: '2026-11-19', grandTotal: 550, paidAmount: 130, pendingAmount: 420, _repairedBalance1035v5: true, paymentHistory: [{ id: 'p_dup1', amount: 65 }, { id: 'p_dup2', amount: 65 }] },
+    { id: 'c_b140', billNo: 'CLN-0140', name: 'COCOS BACKERY', date: '2026-11-24', grandTotal: 550, paidAmount: 0, pendingAmount: 550, _repairedBalance1035v5: true }
+];
+state.cosSales = [];
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('COCOS BACKERY').totalPending, 1035, 'Test 72: Restores 970 -> exact 1035 total due');
+const cln129Fixed = state.customers.find(c => c.billNo === 'CLN-0129');
+const cln140Fixed = state.customers.find(c => c.billNo === 'CLN-0140');
+assertEqual(cln129Fixed.paidAmount, 65, 'Test 72: CLN-0129 double-counted paidAmount restored from 130 to 65');
+assertEqual(cln129Fixed.pendingAmount, 485, 'Test 72: CLN-0129 pending restored from 420 to 485');
+assertEqual(cln140Fixed.pendingAmount, 550, 'Test 72: CLN-0140 stays 550 pending');
+settleCustomerDuesInState({ customerName: 'COCOS BACKERY', payAmt: 485, payDate: '2026-11-29' });
+normalizeCustomerRecords();
+assertEqual(getCustomerTotalPendingDue('COCOS BACKERY').totalPending, 550, 'Test 72: Settling 485 drops due to 550 and v6 never re-triggers');
+
 // Reset test state
 state.customers = [];
 state.cosSales = [];

@@ -1,11 +1,11 @@
 @echo off
 setlocal enabledelayedexpansion
-title FIA CLEAN & CARE - Git Push to GitHub v53.0.0
+title FIA CLEAN & CARE - Git Push to GitHub v53.0.1
 color 0A
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - ONE-CLICK APP UPDATER
-echo               Version: v53.0.0 (Locked Per-Record Ledger)
+echo               Version: v53.0.1 (Locked Per-Record Ledger)
 echo ====================================================================
 echo.
 
@@ -15,7 +15,7 @@ echo [1/4] Checking Changed Files...
 git status -s
 echo.
 
-set COMMIT_MSG=Release v53.0.0: Per-record atomic sync, immutable ledger, daily cloud backup and version lock (%date% %time%)
+set COMMIT_MSG=Release v53.0.1: Prevent duplicate payment merge and restore Cocos Bakery 970 to 1035 due (%date% %time%)
 
 echo [2/4] Staging all files...
 git add -A
@@ -40,14 +40,14 @@ if %errorlevel% equ 0 (
     color 0A
     echo.
     echo ====================================================================
-    echo        [SUCCESS] APP v53.0.0 UPDATED AND PUSHED TO GITHUB!
+    echo        [SUCCESS] APP v53.0.1 UPDATED AND PUSHED TO GITHUB!
     echo ====================================================================
     echo.
     echo  ------------------------------------------------------------------
-    echo   HOW TO ACTIVATE v53.0.0 ON YOUR PHONE / PC:
+    echo   HOW TO ACTIVATE v53.0.1 ON YOUR PHONE / PC:
     echo  ------------------------------------------------------------------
-    echo   1. Wait ~60 seconds for GitHub Pages to publish v53.0.0.
-    echo   2. Tap the version badge at top: [ v53.0.0 ] (or previous version)
+    echo   1. Wait ~60 seconds for GitHub Pages to publish v53.0.1.
+    echo   2. Tap the version badge at top: [ v53.0.1 ] (or previous version)
     echo   3. Tap 'OK' - Cache clears and updates instantly!
     echo.
     echo   (Or go to Settings --^> 'Check for Updates / Clear Cache')

@@ -4,7 +4,7 @@ color 0A
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - AUTOMATED REGRESSION TESTS
-echo                  Version: v53.0.0 (Locked Per-Record Ledger)
+echo                  Version: v53.0.1 (Locked Per-Record Ledger)
 echo ====================================================================
 echo.
 

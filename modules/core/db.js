@@ -20,8 +20,8 @@ import {
 } from './state.js';
 import { round2, normalizeBillRecord } from './accounting-engine.js';
 
-export const APP_VERSION = '53.0.0';
-export const MIN_SUPPORTED_VERSION = '53.0.0';
+export const APP_VERSION = '53.0.1';
+export const MIN_SUPPORTED_VERSION = '53.0.1';
 
 export const LEDGER_COLLECTIONS = [
     'products',
@@ -460,30 +460,37 @@ function mergeBillWithConcurrentPayments(winner, loser) {
     const loseHist = Array.isArray(loser.paymentHistory) ? loser.paymentHistory : [];
 
     if (loseHist.length > 0) {
-        const winIds = new Set(winHist.map(p => p && p.id).filter(Boolean));
-        const resetAt = Number(winner._editedPaymentResetAt || 0);
-        let addedAmount = 0;
-        loseHist.forEach(p => {
-            if (!p || !p.id || winIds.has(p.id)) return;
-            const note = String(p.note || '');
-            if (note.includes('via Bill #')) return;
-            const pTime = Number(p.timestamp || 0);
-            if (resetAt > 0 && pTime <= resetAt) return;
-            winHist.push(p);
-            winIds.add(p.id);
-            addedAmount = round2(addedAmount + Number(p.amount || 0));
-        });
-        if (addedAmount > 0.001) {
-            const norm = normalizeBillRecord(merged);
-            const newPaid = Math.min(norm.collectibleTotal, round2(norm.paidAmount + addedAmount));
-            const newPending = Math.max(0, round2(norm.collectibleTotal - newPaid));
-            merged.paidAmount = newPaid;
-            merged.paid = newPaid;
-            merged.pendingAmount = newPending;
-            merged.balance = newPending;
-            merged.totalReceived = Math.max(Number(merged.totalReceived || 0), round2(newPaid + Number(merged.previousDueSettled || 0)));
-            merged.paymentHistory = winHist;
-            merged.savedAt = Math.max(Number(winner.savedAt || 0), Number(loser.savedAt || 0), Date.now());
+        const winNorm = normalizeBillRecord(winner);
+        const loseNorm = normalizeBillRecord(loser);
+        // If winner has no paymentHistory entries and loser's total paidAmount does not exceed winner's,
+        // loseHist represents the same already-counted initial/prior payment rather than a new concurrent payment.
+        const loserOnlyMirrorsWinnerPaid = winHist.length === 0 && loseNorm.paidAmount <= winNorm.paidAmount + 0.001;
+        if (!loserOnlyMirrorsWinnerPaid) {
+            const winIds = new Set(winHist.map(p => p && p.id).filter(Boolean));
+            const resetAt = Number(winner._editedPaymentResetAt || 0);
+            let addedAmount = 0;
+            loseHist.forEach(p => {
+                if (!p || !p.id || winIds.has(p.id)) return;
+                const note = String(p.note || '');
+                if (note.includes('via Bill #')) return;
+                const pTime = Number(p.timestamp || 0);
+                if (resetAt > 0 && pTime <= resetAt) return;
+                winHist.push(p);
+                winIds.add(p.id);
+                addedAmount = round2(addedAmount + Number(p.amount || 0));
+            });
+            if (addedAmount > 0.001) {
+                const norm = normalizeBillRecord(merged);
+                const newPaid = Math.min(norm.collectibleTotal, round2(norm.paidAmount + addedAmount));
+                const newPending = Math.max(0, round2(norm.collectibleTotal - newPaid));
+                merged.paidAmount = newPaid;
+                merged.paid = newPaid;
+                merged.pendingAmount = newPending;
+                merged.balance = newPending;
+                merged.totalReceived = Math.max(Number(merged.totalReceived || 0), round2(newPaid + Number(merged.previousDueSettled || 0)));
+                merged.paymentHistory = winHist;
+                merged.savedAt = Math.max(Number(winner.savedAt || 0), Number(loser.savedAt || 0), Date.now());
+            }
         }
     }
     return merged;
@@ -1114,7 +1121,7 @@ export function applyCloudData(data, isRealtimeEvent = false) {
 
     const cloudCols = normalizedCloud.collections;
 
-    // 1.5 Revive any non-cancelled Cocos Bakery records not yet v5-repaired if accidentally tombstoned
+    // 1.5 Revive any non-cancelled Cocos Bakery records not yet v6-repaired if accidentally tombstoned
     const isCocosDbName = (n) => {
         const up = String(n || '').trim().toUpperCase();
         if (!up) return false;
@@ -1129,8 +1136,8 @@ export function applyCloudData(data, isRealtimeEvent = false) {
     };
     const reviveCocosFromList = (rawList, isCos) => {
         const arr = Array.isArray(rawList) ? rawList : Object.values(rawList || {});
-        const hasV5 = arr.some(r => r && !r.isCancelled && r.status !== 'cancelled' && r._repairedBalance1035v5 === true && isCocosDbName(isCos ? (r.customer || r.name) : (r.name || r.customer)));
-        if (hasV5) return;
+        const hasV6 = arr.some(r => r && !r.isCancelled && r.status !== 'cancelled' && r._repairedBalance1035v6 === true && isCocosDbName(isCos ? (r.customer || r.name) : (r.name || r.customer)));
+        if (hasV6) return;
         arr.forEach(r => {
             if (!r || r.isCancelled || r.status === 'cancelled' || r.id === 'cocos_due_recovery_1035') return;
             const nm = isCos ? (r.customer || r.name) : (r.name || r.customer);

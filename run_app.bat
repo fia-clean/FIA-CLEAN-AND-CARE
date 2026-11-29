@@ -4,7 +4,7 @@ color 0B
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - APPLICATION LAUNCHER
-echo                  Version: v53.0.0 (Locked Per-Record Ledger)
+echo                  Version: v53.0.1 (Locked Per-Record Ledger)
 echo ====================================================================
 echo.
 
