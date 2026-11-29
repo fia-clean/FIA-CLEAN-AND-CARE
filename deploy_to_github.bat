@@ -1,11 +1,11 @@
 @echo off
 setlocal enabledelayedexpansion
-title FIA CLEAN & CARE - Git Push to GitHub v52.0.7
+title FIA CLEAN & CARE - Git Push to GitHub v52.0.8
 color 0A
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - ONE-CLICK APP UPDATER
-echo               Version: v52.0.7 (Unified Accounting Engine)
+echo               Version: v52.0.8 (Unified Accounting Engine)
 echo ====================================================================
 echo.
 
@@ -15,7 +15,7 @@ echo [1/4] Checking Changed Files...
 git status -s
 echo.
 
-set COMMIT_MSG=Release v52.0.7: Immediate Cocos Backery Due List recovery regardless of cloud pull timing (%date% %time%)
+set COMMIT_MSG=Release v52.0.8: Revive tombstoned Cocos Backery bills and repair 795 to 1035 due (%date% %time%)
 
 echo [2/4] Staging all files...
 git add -A
@@ -40,14 +40,14 @@ if %errorlevel% equ 0 (
     color 0A
     echo.
     echo ====================================================================
-    echo        [SUCCESS] APP v52.0.7 UPDATED AND PUSHED TO GITHUB!
+    echo        [SUCCESS] APP v52.0.8 UPDATED AND PUSHED TO GITHUB!
     echo ====================================================================
     echo.
     echo  ------------------------------------------------------------------
-    echo   HOW TO ACTIVATE v52.0.7 ON YOUR PHONE / PC:
+    echo   HOW TO ACTIVATE v52.0.8 ON YOUR PHONE / PC:
     echo  ------------------------------------------------------------------
-    echo   1. Wait ~60 seconds for GitHub Pages to publish v52.0.7.
-    echo   2. Tap the version badge at top: [ v52.0.7 ] (or previous version)
+    echo   1. Wait ~60 seconds for GitHub Pages to publish v52.0.8.
+    echo   2. Tap the version badge at top: [ v52.0.8 ] (or previous version)
     echo   3. Tap 'OK' - Cache clears and updates instantly!
     echo.
     echo   (Or go to Settings --^> 'Check for Updates / Clear Cache')

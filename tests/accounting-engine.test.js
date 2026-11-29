@@ -26,7 +26,7 @@ import {
 } from '../modules/customers/customer.js';
 import { getNextBillNumber } from '../modules/billing/billing.js';
 import { calculateInvoicePreviewBalances } from '../modules/billing/invoice-preview.js';
-import { mergeCustomerBills } from '../modules/core/db.js';
+import { mergeCustomerBills, applyCloudData } from '../modules/core/db.js';
 
 let passed = 0;
 let failed = 0;
@@ -1018,6 +1018,24 @@ const dueSummaryCocoBackery = computeCustomerPendingSummary({ customers: state.c
 assertEqual(dueSummaryCocoBackery.totalPending, 1035, 'Test 70: COCO BACKERY appears in Due List with 1035 pending even before cloud pull settles');
 delete globalThis.window;
 delete globalThis.navigator;
+
+// Test 71: Live 9-bill COCOS BACKERY scenario (485 + 310 = 795, even with v4 stamp & tombstones) revives & restores exact 1035 via applyCloudData
+state.customers = [];
+state.cosSales = [];
+markIdDeleted('live_b9');
+applyCloudData({
+    _deletedIds: ['live_b9'],
+    customers: [
+        { id: 'live_b1', billNo: 'CLN-0005', name: 'COCOS BACKERY', date: '2026-09-27', grandTotal: 710, paidAmount: 710, pendingAmount: 0, _repairedBalance1035v4: true },
+        { id: 'live_b5', billNo: 'CLN-0068', name: 'COCOS BACKERY', date: '2026-10-26', grandTotal: 365, paidAmount: 55, pendingAmount: 310, _repairedBalance1035v4: true },
+        { id: 'live_b8', billNo: 'CLN-0129', name: 'COCOS BACKERY', date: '2026-11-19', grandTotal: 550, paidAmount: 65, pendingAmount: 485, _repairedBalance1035v4: true },
+        { id: 'live_b9', billNo: 'CLN-0140', name: 'COCOS BACKERY', date: '2026-11-24', grandTotal: 550, paidAmount: 550, pendingAmount: 0, _repairedBalance1035v4: true }
+    ]
+}, false);
+assertEqual(getCustomerTotalPendingDue('COCOS BACKERY').totalPending, 1035, 'Test 71: Revives tombstoned bill & restores 795 -> exact 1035 due');
+const cln140 = state.customers.find(c => c.billNo === 'CLN-0140');
+assertEqual(cln140.pendingAmount, 240, 'Test 71: CLN-0140 restored to 240 pending (240 + 485 + 310 = 1035)');
+state.deletedRecordIds.clear();
 
 // Reset test state
 state.customers = [];

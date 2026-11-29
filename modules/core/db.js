@@ -703,6 +703,46 @@ export function applyCloudData(data, isRealtimeEvent = false) {
         } catch(e) {}
     }
 
+    // 1.5 Revive any non-cancelled Cocos Bakery records not yet v5-repaired if accidentally tombstoned
+    const isCocosDbName = (n) => {
+        const up = String(n || '').trim().toUpperCase();
+        if (!up) return false;
+        const stripped = up.replace(/[^A-Z0-9\u0D00-\u0D7F]/g, '');
+        return up.includes('COCOS') || up.includes("COCO'S") || up.includes('COCO BAK') || up.includes('COCO BACK') ||
+            up.includes('KOKOS') || up.includes('KOKKOS') || up.includes('KOCOS') ||
+            up.includes('കോക്കോസ്') || up.includes('കോക്കോ') ||
+            stripped.includes('COCOS') || stripped.includes('COCOBAK') || stripped.includes('COCOBACK') ||
+            stripped.includes('KOKOS') || stripped.includes('KOCOS') ||
+            stripped.includes('കോക്കോസ്') || stripped.includes('കോക്കോ') ||
+            /\bCOCO\b/.test(up);
+    };
+    const reviveCocosFromList = (rawList, isCos) => {
+        const arr = Array.isArray(rawList) ? rawList : Object.values(rawList || {});
+        const hasV5 = arr.some(r => r && !r.isCancelled && r.status !== 'cancelled' && r._repairedBalance1035v5 === true && isCocosDbName(isCos ? (r.customer || r.name) : (r.name || r.customer)));
+        if (hasV5) return;
+        arr.forEach(r => {
+            if (!r || r.isCancelled || r.status === 'cancelled' || r.id === 'cocos_due_recovery_1035') return;
+            const nm = isCos ? (r.customer || r.name) : (r.name || r.customer);
+            if (!isCocosDbName(nm)) return;
+            if (r._deleted) delete r._deleted;
+            if (r.id) state.deletedRecordIds.delete(String(r.id).trim().toLowerCase());
+            const cleanN = String(nm || '').trim().toLowerCase();
+            if (cleanN) {
+                state.deletedRecordIds.delete('custname_' + cleanN);
+                state.deletedRecordIds.delete('custname_' + cleanN.replace(/\s+/g, ''));
+            }
+        });
+    };
+    reviveCocosFromList(data.customers, false);
+    reviveCocosFromList(data.cosSales, true);
+    reviveCocosFromList(state.customers, false);
+    reviveCocosFromList(state.cosSales, true);
+    if (hasLS) {
+        try {
+            localStorage.setItem('fia_deleted_ids', JSON.stringify(Array.from(state.deletedRecordIds)));
+        } catch(e) {}
+    }
+
     // 2. Immediately purge any locally stored items that match tombstones
     state.products = (state.products || []).filter(p => !isItemDeleted(p, 'product'));
     state.cosProducts = (state.cosProducts || []).filter(p => !isItemDeleted(p, 'cosProduct'));
@@ -777,6 +817,7 @@ export function applyCloudData(data, isRealtimeEvent = false) {
 }
 
 export function updateBillingFormDisplays() {
+    if (typeof document === 'undefined') return;
     try {
         const billNoEl = document.getElementById('billNumberDisplay');
         const idxEl = document.getElementById('custIndex');

@@ -621,9 +621,12 @@ export function normalizeCustomerRecords() {
         saveLocalStateSafely();
     }
 
-    if (typeof window !== 'undefined' && typeof window.auditAndRepairCustomerBalances === 'function') {
+    const auditor = (typeof window !== 'undefined' && typeof window.auditAndRepairCustomerBalances === 'function')
+        ? window.auditAndRepairCustomerBalances
+        : (typeof globalThis !== 'undefined' && typeof globalThis.auditAndRepairCustomerBalances === 'function' ? globalThis.auditAndRepairCustomerBalances : null);
+    if (auditor) {
         try {
-            window.auditAndRepairCustomerBalances();
+            auditor();
         } catch (e) {
             console.warn('auditAndRepairCustomerBalances error:', e);
         }

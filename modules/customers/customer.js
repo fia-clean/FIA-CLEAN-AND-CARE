@@ -704,9 +704,9 @@ export function auditAndRepairCustomerBalances(options = {}) {
         let cocosBills = collectCocosBills();
         let cocosProfiles = collectCocosProfiles();
 
-        // If a temporary synthetic recovery bill coexists with newly pulled real Cocos bills not yet v4-repaired, remove the temporary synthetic bill so real bills reconcile cleanly
+        // If a temporary synthetic recovery bill coexists with newly pulled real Cocos bills not yet v5-repaired, remove the temporary synthetic bill so real bills reconcile cleanly
         const realCocosBills = cocosBills.filter(b => b.id !== 'cocos_due_recovery_1035');
-        if (realCocosBills.length > 0 && !realCocosBills.some(b => b._repairedBalance1035v4 === true)) {
+        if (realCocosBills.length > 0 && !realCocosBills.some(b => b._repairedBalance1035v5 === true)) {
             const synIdx = (state.customers || []).findIndex(c => c && c.id === 'cocos_due_recovery_1035');
             if (synIdx !== -1) {
                 state.customers.splice(synIdx, 1);
@@ -715,8 +715,8 @@ export function auditAndRepairCustomerBalances(options = {}) {
             }
         }
 
-        const alreadyRepairedV4 = cocosBills.some(b => b && b._repairedBalance1035v4 === true);
-        if (!alreadyRepairedV4) {
+        const alreadyRepairedV5 = cocosBills.some(b => b && b._repairedBalance1035v5 === true);
+        if (!alreadyRepairedV5) {
             const nowTs = Date.now();
             const unmarkCocosRecord = (rec, rawName) => {
                 if (!rec) return;
@@ -868,10 +868,10 @@ export function auditAndRepairCustomerBalances(options = {}) {
                 }
             };
 
-            const stampV4All = () => {
+            const stampV5All = () => {
                 cocosBills.forEach(b => {
-                    if (b && b._repairedBalance1035v4 !== true) {
-                        b._repairedBalance1035v4 = true;
+                    if (b && b._repairedBalance1035v5 !== true) {
+                        b._repairedBalance1035v5 = true;
                         b.savedAt = nowTs;
                     }
                 });
@@ -886,7 +886,7 @@ export function auditAndRepairCustomerBalances(options = {}) {
                         sanitizeRepairedPaymentHistory(rec, norm.paidAmount);
                     }
                 });
-                stampV4All();
+                stampV5All();
                 modified = true;
             } else if (cocosBills.length > 0 && currentTotalPending > 1035 + 0.01) {
                 // Recovered pre-payment state (e.g. ₹2035 pending before the ₹1000 lump sum payment)
@@ -902,7 +902,7 @@ export function auditAndRepairCustomerBalances(options = {}) {
                         note: 'One-time lump sum settlement (Recovered)',
                         idGenerator: generateUniqueRecordId
                     });
-                    stampV4All();
+                    stampV5All();
                     modified = true;
                 }
             } else if (cocosBills.length > 0 && currentTotalPending < 1035 - 0.01) {
@@ -919,7 +919,7 @@ export function auditAndRepairCustomerBalances(options = {}) {
                     const histSum = Array.isArray(b.paymentHistory)
                         ? round2(b.paymentHistory.reduce((s, p) => s + Number(p?.amount || 0), 0))
                         : 0;
-                    return b._repairedBalance1035 === true || b._repairedBalance1035v2 === true || b._repairedBalance1035v3 === true || Number(b.previousDueSettled || 0) > 0.001 || hasAutoBillNote || histSum < norm.collectibleTotal - 0.01;
+                    return b._repairedBalance1035 === true || b._repairedBalance1035v2 === true || b._repairedBalance1035v3 === true || b._repairedBalance1035v4 === true || Number(b.previousDueSettled || 0) > 0.001 || hasAutoBillNote || histSum < norm.collectibleTotal - 0.01;
                 });
                 const otherCandidates = recoverable.filter(b => !priorityCandidates.includes(b)).reverse();
                 const reversedPriority = priorityCandidates.slice().reverse();
@@ -953,6 +953,7 @@ export function auditAndRepairCustomerBalances(options = {}) {
                         rec._repairedBalance1035v2 = true;
                         rec._repairedBalance1035v3 = true;
                         rec._repairedBalance1035v4 = true;
+                        rec._repairedBalance1035v5 = true;
                         rec.savedAt = nowTs;
                         toRestore = round2(toRestore - portion);
                         modified = true;
@@ -996,6 +997,7 @@ export function auditAndRepairCustomerBalances(options = {}) {
                         _repairedBalance1035v2: true,
                         _repairedBalance1035v3: true,
                         _repairedBalance1035v4: true,
+                        _repairedBalance1035v5: true,
                         savedAt: nowTs,
                         createdAt: nowTs
                     };
@@ -1003,7 +1005,7 @@ export function auditAndRepairCustomerBalances(options = {}) {
                     cocosBills.push(adjBill);
                     modified = true;
                 }
-                stampV4All();
+                stampV5All();
             } else if (cocosBills.length === 0 && !waitingForInitialCloudPull) {
                 // ALL Cocos Bakery bills were lost and none existed in local snapshots or cloud:
                 // Recover profile + create the corrected ₹2035 total / ₹1000 paid / ₹1035 due record
@@ -1067,6 +1069,7 @@ export function auditAndRepairCustomerBalances(options = {}) {
                     _repairedBalance1035v2: true,
                     _repairedBalance1035v3: true,
                     _repairedBalance1035v4: true,
+                    _repairedBalance1035v5: true,
                     savedAt: nowTs,
                     createdAt: nowTs
                 };
@@ -2178,6 +2181,9 @@ export function shareCustomerConsolidationReport() {
 }
 
 // Window attachments for inline HTML onclick handlers
+if (typeof globalThis !== 'undefined') {
+    globalThis.auditAndRepairCustomerBalances = auditAndRepairCustomerBalances;
+}
 if (typeof window !== 'undefined') {
     window.switchCustomerSubTab = switchCustomerSubTab;
     window.saveDirectCustomer = saveDirectCustomerProfile;
