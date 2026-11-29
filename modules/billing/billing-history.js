@@ -572,12 +572,12 @@ export function deleteCustomerBill(billIdentifier, askConfirm = true) {
         shouldRestoreStock = confirm(`Bill #${c.billNo || 'selected'} is being deleted.\n\nDo you want to RESTORE items back into product inventory stock?\n\n• Click [OK] = Restore Stock to Inventory\n• Click [Cancel] = Delete WITHOUT restoring stock`);
     }
 
-    c._deleted = true;
-    // Tombstone only the specific unique record ID to prevent suppressing other bills
-    if (c.id) {
-        markIdDeleted(c.id);
-    } else if (c.billNo) {
+    // Tombstone only the specific unique record ID and archive record non-destructively
+    if (!c.id && c.billNo) {
         c.id = 'bill_' + c.billNo;
+    }
+    markRecordDeleted(c, 'customer');
+    if (c.id) {
         markIdDeleted(c.id);
     }
     if (Array.isArray(state.clearedDayBookEntries)) {
@@ -636,12 +636,12 @@ export function deleteCosSale(billIdentifier, askConfirm = true) {
         shouldRestoreStock = confirm(`Cosmetics Bill #${s.billNo || 'selected'} is being deleted.\n\nDo you want to RESTORE items back into cosmetics stock?\n\n• Click [OK] = Restore Stock to Inventory\n• Click [Cancel] = Delete WITHOUT restoring stock`);
     }
 
-    s._deleted = true;
-    // Tombstone only the specific unique record ID
-    if (s.id) {
-        markIdDeleted(s.id);
-    } else if (s.billNo) {
+    // Tombstone only the specific unique record ID and archive record non-destructively
+    if (!s.id && s.billNo) {
         s.id = 'cossale_' + s.billNo;
+    }
+    markRecordDeleted(s, 'cosSale');
+    if (s.id) {
         markIdDeleted(s.id);
     }
 

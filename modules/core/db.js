@@ -1,5 +1,5 @@
 /**
- * FIA CLEAN & CARE - Firebase Realtime Database Sync & Tombstone Engine
+ * FIA CLEAN & CARE - Per-Record Atomic Firebase Sync, Backup & Version Lock Engine
  */
 
 import {
@@ -13,18 +13,139 @@ import {
     isBareBillNo,
     saveLocalStateSafely,
     createAutomaticLocalBackup,
+    archiveSoftDeletedRecord,
     normalizeLoadedProducts,
     normalizeCustomerRecords,
     normalizePurchases
 } from './state.js';
 import { round2, normalizeBillRecord } from './accounting-engine.js';
 
+export const APP_VERSION = '53.0.0';
+export const MIN_SUPPORTED_VERSION = '53.0.0';
+
+export const LEDGER_COLLECTIONS = [
+    'products',
+    'cosProducts',
+    'customers',
+    'purchases',
+    'expenses',
+    'cosPurchases',
+    'cosSales',
+    'packages',
+    'demands',
+    'orders',
+    'orderNotes',
+    'stockReturns'
+];
+
+const COLLECTION_TO_TYPE = {
+    products: 'product',
+    cosProducts: 'cosProduct',
+    customers: 'customer',
+    purchases: 'purchase',
+    expenses: 'expense',
+    cosPurchases: 'cosPurchase',
+    cosSales: 'cosSale',
+    packages: 'package',
+    demands: 'demand',
+    orders: 'order',
+    orderNotes: 'orderNote',
+    stockReturns: 'stockReturn'
+};
+
 export let lastLocalCloudUpdatedAt = 0;
 export let hasCompletedInitialCloudSync = false;
 export let hasSettledInitialPull = false;
 
+let isCloudWriteBlockedByVersion = false;
+let hasPromptedVersionUpgrade = false;
+let isCreatingDailyBackup = false;
+let hasEnsuredPreMigrationBackup = false;
+let lastKnownCloudData = null;
+let lastCloudLedgerDigests = {};
+let lastCloudScalarSnapshot = null;
+
+export function isCloudWriteBlocked() {
+    return isCloudWriteBlockedByVersion === true;
+}
+
+export function compareSemver(a, b) {
+    const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+    const pb = String(b || '0.0.0').replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
+    const len = Math.max(pa.length, pb.length, 3);
+    for (let i = 0; i < len; i++) {
+        const va = pa[i] || 0;
+        const vb = pb[i] || 0;
+        if (va > vb) return 1;
+        if (va < vb) return -1;
+    }
+    return 0;
+}
+
+export function isClientOutdatedAgainstMeta(meta, currentVer = APP_VERSION) {
+    if (!meta || !meta.minSupportedVersion) return false;
+    return compareSemver(currentVer, meta.minSupportedVersion) < 0;
+}
+
+export function toFirebaseSafeKey(rawKey) {
+    const cleaned = String(rawKey || '')
+        .trim()
+        .replace(/[.#$\[\]/\s]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+    return cleaned || ('rec_' + Date.now());
+}
+
+export function getRecordCloudKey(collection, item) {
+    if (!item || typeof item !== 'object') return '';
+    if (collection === 'customers') {
+        if (item.id) return toFirebaseSafeKey(item.id);
+        if (item.billNo) return toFirebaseSafeKey('bill_' + String(item.billNo).trim());
+        if (item.name) return toFirebaseSafeKey('profile_' + String(item.name).trim().toUpperCase());
+        return '';
+    }
+    if (collection === 'cosSales') {
+        if (item.id) return toFirebaseSafeKey(item.id);
+        if (item.billNo) return toFirebaseSafeKey('cossale_' + String(item.billNo).trim());
+        return '';
+    }
+    if (item.id) return toFirebaseSafeKey(item.id);
+    if (item.orderNo) return toFirebaseSafeKey('ord_' + String(item.orderNo).trim());
+    if (item.name) return toFirebaseSafeKey(collection + '_' + String(item.name).trim().toLowerCase());
+    return '';
+}
+
+function sanitizeForFirebase(obj) {
+    if (obj === undefined) return null;
+    try {
+        return JSON.parse(JSON.stringify(obj));
+    } catch (e) {
+        return obj;
+    }
+}
+
+export function computeRecordDigest(record) {
+    if (!record || typeof record !== 'object') return '';
+    try {
+        const clone = {};
+        Object.keys(record).sort().forEach(k => {
+            if (record[k] !== undefined) clone[k] = record[k];
+        });
+        return JSON.stringify(clone);
+    } catch (e) {
+        return String(record.savedAt || record.updatedAt || record.createdAt || '');
+    }
+}
+
+function getLocalDateKey() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+}
+
 export function ensureFirebaseAuth() {
-    if (!window.FB_AUTH) return Promise.resolve(null);
+    if (typeof window === 'undefined' || !window.FB_AUTH) return Promise.resolve(null);
     if (window.FB_AUTH.currentUser) return Promise.resolve(window.FB_AUTH.currentUser);
     if (typeof window.ensureFirebaseAuth === 'function') {
         return window.ensureFirebaseAuth();
@@ -38,6 +159,16 @@ export function ensureFirebaseAuth() {
     });
 }
 
+async function getFirebaseAuthToken() {
+    try {
+        const user = await (ensureFirebaseAuth ? ensureFirebaseAuth().catch(() => null) : Promise.resolve(null));
+        if (user && typeof user.getIdToken === 'function') {
+            return await user.getIdToken();
+        }
+    } catch (e) {}
+    return null;
+}
+
 export function updateSyncStatus(connected, customText) {
     if (typeof document === 'undefined') return;
     const el = document.getElementById('syncStatus');
@@ -45,9 +176,10 @@ export function updateSyncStatus(connected, customText) {
     const bottomBanner = document.getElementById('offlinePwaBanner');
 
     const isAuthReq = (customText || '').includes('Auth') || (customText || '').includes('Security');
+    const isUpdateReq = (customText || '').includes('Update Required');
 
     if (bottomBanner) {
-        if (connected === true || (connected === false && navigator.onLine && isAuthReq)) {
+        if (connected === true || (connected === false && navigator.onLine && (isAuthReq || isUpdateReq))) {
             bottomBanner.classList.add('hidden');
         } else if (!connected && !navigator.onLine) {
             bottomBanner.classList.remove('hidden');
@@ -64,13 +196,14 @@ export function updateSyncStatus(connected, customText) {
             el.title = 'Cloud Synced. Tap to re-sync immediately.';
         } else if (connected === false) {
             const text = customText || 'Working under offline mode';
-            const dotColor = isAuthReq ? 'bg-amber-500' : 'bg-rose-500';
-            const textColor = isAuthReq ? 'text-amber-800 bg-amber-50 border-amber-300 hover:bg-amber-100' : 'text-rose-800 bg-rose-50 border-rose-300 hover:bg-rose-100';
+            const dotColor = (isAuthReq || isUpdateReq) ? 'bg-amber-500' : 'bg-rose-500';
+            const textColor = (isAuthReq || isUpdateReq) ? 'text-amber-800 bg-amber-50 border-amber-300 hover:bg-amber-100' : 'text-rose-800 bg-rose-50 border-rose-300 hover:bg-rose-100';
             el.innerHTML = `<span class="w-2 h-2 rounded-full ${dotColor} shrink-0 animate-pulse"></span> ${text}`;
             el.className = `inline-flex items-center gap-1.5 text-[11px] font-bold ${textColor} px-2.5 py-1 rounded-full border shadow-xs whitespace-nowrap min-w-0 transition-colors cursor-pointer`;
-            el.title = isAuthReq ? 'Authentication required. Tap to open Settings.' : 'Offline mode. Tap to retry connection.';
+            el.title = isUpdateReq
+                ? 'A newer locked version is required before syncing. Tap to update.'
+                : (isAuthReq ? 'Authentication required. Tap to open Settings.' : 'Offline mode. Tap to retry connection.');
         } else {
-            // connecting / syncing
             const text = customText || 'Connecting to Cloud Database...';
             el.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500 shrink-0 animate-pulse"></span> ${text}`;
             el.className = 'inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-800 bg-amber-50 px-2.5 py-1 rounded-full border border-amber-300 shadow-xs whitespace-nowrap min-w-0 transition-colors cursor-pointer hover:bg-amber-100';
@@ -83,7 +216,10 @@ export function updateSyncStatus(connected, customText) {
             syncBadge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Direct Sync Active';
             syncBadge.className = 'mt-1 inline-flex items-center gap-1.5 text-[10px] font-bold text-emerald-300 bg-emerald-950/60 border border-emerald-800/60 px-2.5 py-1.5 rounded-full';
         } else if (connected === false) {
-            if (isAuthReq) {
+            if (isUpdateReq) {
+                syncBadge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span> Update Required';
+                syncBadge.className = 'mt-1 inline-flex items-center gap-1.5 text-[10px] font-bold text-amber-300 bg-amber-950/50 border border-amber-800/60 px-2.5 py-1.5 rounded-full cursor-pointer';
+            } else if (isAuthReq) {
                 syncBadge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse"></span> Auth Required';
                 syncBadge.className = 'mt-1 inline-flex items-center gap-1.5 text-[10px] font-bold text-amber-300 bg-amber-950/50 border border-amber-800/60 px-2.5 py-1.5 rounded-full cursor-pointer';
             } else {
@@ -102,18 +238,29 @@ export function ensureStableTransactionIds() {
     (state.products || []).forEach((p, idx) => {
         if (!p) return;
         if (!p.id) p.id = 'prod_' + (stamp + idx);
+        if (!p.savedAt) p.savedAt = stamp + idx;
     });
     (state.cosProducts || []).forEach((p, idx) => {
         if (!p) return;
         if (!p.id) p.id = 'cp_' + (stamp + idx);
+        if (!p.savedAt) p.savedAt = stamp + idx;
     });
     (state.packages || []).forEach((p, idx) => {
         if (!p) return;
         if (!p.id) p.id = 'pkg_' + (stamp + idx);
+        if (!p.savedAt) p.savedAt = stamp + idx;
     });
     (state.customers || []).forEach((c, idx) => {
         if (!c) return;
-        if (!c.id && !c.billNo) c.id = 'cust_' + (stamp + idx);
+        if (!c.id) {
+            if (c.billNo) {
+                c.id = 'bill_' + String(c.billNo).trim();
+            } else if (c.name) {
+                c.id = 'profile_' + toFirebaseSafeKey(String(c.name).trim().toUpperCase());
+            } else {
+                c.id = 'cust_' + (stamp + idx);
+            }
+        }
         if (!c.savedAt) c.savedAt = stamp + idx;
     });
     (state.purchases || []).forEach((p, idx) => {
@@ -133,7 +280,9 @@ export function ensureStableTransactionIds() {
     });
     (state.cosSales || []).forEach((s, idx) => {
         if (!s) return;
-        if (!s.id && !s.billNo) s.id = 'cossale_' + (stamp + idx);
+        if (!s.id) {
+            s.id = s.billNo ? ('cossale_' + String(s.billNo).trim()) : ('cossale_' + (stamp + idx));
+        }
         if (!s.savedAt) s.savedAt = stamp + idx;
     });
     (state.stockReturns || []).forEach((r, idx) => {
@@ -169,28 +318,24 @@ function mergeProductRecords(base, incoming) {
     const merged = { ...secondary, ...primary };
     merged.id = primary.id || secondary.id;
 
-    // Wholesale Price preservation: Never allow a valid positive wholesalePrice to be wiped by 0, null, or undefined
     const pW = parseFloat(primary.wholesalePrice);
     const sW = parseFloat(secondary.wholesalePrice);
     if ((!Number.isFinite(pW) || pW <= 0) && Number.isFinite(sW) && sW > 0) {
         merged.wholesalePrice = sW;
     }
 
-    // Retail Price preservation
     const pR = parseFloat(primary.retailPrice || primary.salePrice);
     const sR = parseFloat(secondary.retailPrice || secondary.salePrice);
     if ((!Number.isFinite(pR) || pR <= 0) && Number.isFinite(sR) && sR > 0) {
         merged.retailPrice = sR;
     }
 
-    // Cost Price preservation
     const pC = parseFloat(primary.costPrice || primary.price1);
     const sC = parseFloat(secondary.costPrice || secondary.price1);
     if ((!Number.isFinite(pC) || pC <= 0) && Number.isFinite(sC) && sC > 0) {
         merged.costPrice = sC;
     }
 
-    // Variants merging: preserve wholesale and retail prices on each variant
     if (Array.isArray(primary.variants) || Array.isArray(secondary.variants)) {
         const primVars = Array.isArray(primary.variants) ? primary.variants : [];
         const secVars = Array.isArray(secondary.variants) ? secondary.variants : [];
@@ -321,7 +466,6 @@ function mergeBillWithConcurrentPayments(winner, loser) {
         loseHist.forEach(p => {
             if (!p || !p.id || winIds.has(p.id)) return;
             const note = String(p.note || '');
-            // Never resurrect bill-triggered settlements that may have been reverted on edit
             if (note.includes('via Bill #')) return;
             const pTime = Number(p.timestamp || 0);
             if (resetAt > 0 && pTime <= resetAt) return;
@@ -346,15 +490,14 @@ function mergeBillWithConcurrentPayments(winner, loser) {
 }
 
 export function mergeCustomerBills(localList, cloudList) {
-    const profileMap = new Map(); // key: UPPERCASE customer name
-    const billMap = new Map();    // key: lowercase unique bill ID
+    const profileMap = new Map();
+    const billMap = new Map();
 
     const processItem = (c) => {
         if (!c || isCustItemDeleted(c)) return;
         if (c.name) c.name = String(c.name).trim().toUpperCase();
 
         if (c.billNo) {
-            // It is a customer bill
             const billId = String(c.id || ('bill_' + c.billNo)).trim().toLowerCase();
             if (!billMap.has(billId)) {
                 billMap.set(billId, { ...c, id: c.id || ('bill_' + c.billNo) });
@@ -373,7 +516,6 @@ export function mergeCustomerBills(localList, cloudList) {
                 }
             }
         } else {
-            // It is a pure customer directory profile
             const upperName = String(c.name || '').trim().toUpperCase();
             if (!upperName) return;
             if (!profileMap.has(upperName)) {
@@ -397,7 +539,6 @@ export function mergeCustomerBills(localList, cloudList) {
     const rawLocal = Array.isArray(localList) ? localList : Object.values(localList || {});
     rawLocal.forEach(c => processItem(c));
 
-    // Handle bill number collisions between distinct bills with DIFFERENT IDs
     const bills = Array.from(billMap.values());
     let maxNum = 0;
     bills.forEach(b => {
@@ -411,11 +552,9 @@ export function mergeCustomerBills(localList, cloudList) {
         if (!billNoMap.has(bNo)) {
             billNoMap.set(bNo, b);
         } else {
-            // Collision between two different bills created offline on different devices!
             const existing = billNoMap.get(bNo);
             const tIncoming = Number(b.savedAt || b.createdAt || 0);
             const tExisting = Number(existing.savedAt || existing.createdAt || 0);
-            // The newer bill gets renumbered to next sequential number; older keeps its number
             const newer = tIncoming >= tExisting ? b : existing;
             maxNum++;
             const newBillNo = 'CLN-' + String(maxNum).padStart(4, '0');
@@ -428,7 +567,7 @@ export function mergeCustomerBills(localList, cloudList) {
 }
 
 export function mergeCosSales(localList, cloudList) {
-    const saleMap = new Map(); // key: lowercase unique sale ID
+    const saleMap = new Map();
 
     const processItem = (s) => {
         if (!s || isCustItemDeleted(s) || isRecordDeleted('cosSale', s)) return;
@@ -453,7 +592,6 @@ export function mergeCosSales(localList, cloudList) {
     const rawLocal = Array.isArray(localList) ? localList : Object.values(localList || {});
     rawLocal.forEach(s => processItem(s));
 
-    // Handle cosmetics bill number collisions between distinct sales with DIFFERENT IDs
     const sales = Array.from(saleMap.values());
     let maxNum = 0;
     sales.forEach(s => {
@@ -481,11 +619,92 @@ export function mergeCosSales(localList, cloudList) {
     return Array.from(saleMap.values());
 }
 
+/**
+ * Unifies legacy top-level arrays (fia_data[col]) and new per-record maps (fia_data/ledger[col])
+ * into clean per-collection record lists plus extracted ledger digests & archived deleted items.
+ */
+export function normalizeCloudSnapshotToCollections(rawData) {
+    const result = {
+        collections: {},
+        ledgerDigests: {},
+        archivedByCollection: {},
+        hasLegacyCollections: false,
+        hasLedgerNode: !!(rawData && rawData.ledger && typeof rawData.ledger === 'object')
+    };
+
+    if (!rawData || typeof rawData !== 'object') {
+        LEDGER_COLLECTIONS.forEach(col => {
+            result.collections[col] = [];
+            result.ledgerDigests[col] = {};
+            result.archivedByCollection[col] = {};
+        });
+        return result;
+    }
+
+    const ledgerRoot = (rawData.ledger && typeof rawData.ledger === 'object') ? rawData.ledger : {};
+
+    LEDGER_COLLECTIONS.forEach(col => {
+        const byKey = new Map();
+        const digests = {};
+        const archived = {};
+
+        const ingestSource = (source, isFromLedger) => {
+            if (!source) return;
+            const entries = Array.isArray(source)
+                ? source.map(v => [getRecordCloudKey(col, v), v])
+                : Object.entries(source);
+            entries.forEach(([mapKey, item]) => {
+                if (!item || typeof item !== 'object') return;
+                const safeKey = getRecordCloudKey(col, item) || toFirebaseSafeKey(mapKey);
+                if (!safeKey) return;
+                if (isFromLedger) {
+                    digests[safeKey] = computeRecordDigest(item);
+                }
+                const prev = byKey.get(safeKey);
+                if (!prev) {
+                    byKey.set(safeKey, item);
+                } else {
+                    const tNew = Number(item.deletedAt || item.savedAt || item.updatedAt || item.createdAt || 0);
+                    const tOld = Number(prev.deletedAt || prev.savedAt || prev.updatedAt || prev.createdAt || 0);
+                    if (tNew > tOld || (tNew === tOld && isFromLedger)) {
+                        byKey.set(safeKey, item);
+                    }
+                }
+            });
+        };
+
+        if (rawData[col]) {
+            const legacyRaw = Array.isArray(rawData[col]) ? rawData[col] : Object.values(rawData[col] || {});
+            if (legacyRaw.length > 0) result.hasLegacyCollections = true;
+            ingestSource(rawData[col], false);
+        }
+        if (ledgerRoot[col]) {
+            ingestSource(ledgerRoot[col], true);
+        }
+
+        const activeList = [];
+        byKey.forEach((item, safeKey) => {
+            if (item._deleted === true) {
+                archived[safeKey] = item;
+            } else {
+                activeList.push(item);
+            }
+        });
+
+        result.collections[col] = activeList;
+        result.ledgerDigests[col] = digests;
+        result.archivedByCollection[col] = archived;
+    });
+
+    return result;
+}
+
 export function detectLocalUnsynced(localState, cloudData) {
     if (!cloudData) return true;
+    const normalized = normalizeCloudSnapshotToCollections(cloudData);
+    const cols = normalized.collections;
 
-    // Check cleaning products
-    const cloudProducts = Array.isArray(cloudData.products) ? cloudData.products : Object.values(cloudData.products || {});
+    const cloudProducts = cols.products || [];
     const cloudProdMap = new Map();
     cloudProducts.forEach(p => {
         if (!p) return;
@@ -499,8 +718,7 @@ export function detectLocalUnsynced(localState, cloudData) {
         if (Number(lp.savedAt || 0) > Number(cp.savedAt || 0)) return true;
     }
 
-    // Check cosmetic products
-    const cloudCos = Array.isArray(cloudData.cosProducts) ? cloudData.cosProducts : Object.values(cloudData.cosProducts || {});
+    const cloudCos = cols.cosProducts || [];
     const cloudCosMap = new Map();
     cloudCos.forEach(p => {
         if (!p) return;
@@ -514,8 +732,7 @@ export function detectLocalUnsynced(localState, cloudData) {
         if (Number(lp.savedAt || 0) > Number(cp.savedAt || 0)) return true;
     }
 
-    // Check packages
-    const cloudPkgs = Array.isArray(cloudData.packages) ? cloudData.packages : Object.values(cloudData.packages || {});
+    const cloudPkgs = cols.packages || [];
     const cloudPkgMap = new Map();
     cloudPkgs.forEach(p => {
         if (!p) return;
@@ -529,8 +746,7 @@ export function detectLocalUnsynced(localState, cloudData) {
         if (Number(lp.savedAt || 0) > Number(cp.savedAt || 0)) return true;
     }
 
-    // Check customers
-    const cloudCusts = Array.isArray(cloudData.customers) ? cloudData.customers : Object.values(cloudData.customers || {});
+    const cloudCusts = cols.customers || [];
     const cloudCustMap = new Map();
     cloudCusts.forEach(c => {
         if (!c) return;
@@ -540,20 +756,22 @@ export function detectLocalUnsynced(localState, cloudData) {
     });
     for (const lc of (localState.customers || [])) {
         if (!lc || isCustItemDeleted(lc)) continue;
-        const cc = (lc.id && cloudCustMap.get(String(lc.id).trim().toLowerCase())) || 
+        const cc = (lc.id && cloudCustMap.get(String(lc.id).trim().toLowerCase())) ||
                    (lc.billNo && cloudCustMap.get('b_' + String(lc.billNo).trim().toUpperCase())) ||
                    (!lc.billNo && lc.name && cloudCustMap.get('p_' + String(lc.name).trim().toUpperCase()));
         if (!cc) return true;
         if (Number(lc.savedAt || lc.createdAt || 0) > Number(cc.savedAt || cc.createdAt || 0)) return true;
     }
 
-    // Check purchases, expenses, cosPurchases, cosSales, stockReturns
     const listPairs = [
-        { local: localState.purchases, cloud: cloudData.purchases },
-        { local: localState.expenses, cloud: cloudData.expenses },
-        { local: localState.cosPurchases, cloud: cloudData.cosPurchases },
-        { local: localState.cosSales, cloud: cloudData.cosSales },
-        { local: localState.stockReturns, cloud: cloudData.stockReturns }
+        { local: localState.purchases, cloud: cols.purchases },
+        { local: localState.expenses, cloud: cols.expenses },
+        { local: localState.cosPurchases, cloud: cols.cosPurchases },
+        { local: localState.cosSales, cloud: cols.cosSales },
+        { local: localState.demands, cloud: cols.demands },
+        { local: localState.orders, cloud: cols.orders },
+        { local: localState.orderNotes, cloud: cols.orderNotes },
+        { local: localState.stockReturns, cloud: cols.stockReturns }
     ];
     for (const pair of listPairs) {
         const rawCloud = Array.isArray(pair.cloud) ? pair.cloud : Object.values(pair.cloud || {});
@@ -573,7 +791,135 @@ export function detectLocalUnsynced(localState, cloudData) {
         }
     }
 
+    // Check if any local active record is not yet present in fia_data/ledger (migration needed)
+    for (const col of LEDGER_COLLECTIONS) {
+        const known = normalized.ledgerDigests[col] || {};
+        for (const item of (localState[col] || [])) {
+            if (!item) continue;
+            const isDel = col === 'customers' ? isCustItemDeleted(item) : isItemDeleted(item, COLLECTION_TO_TYPE[col]);
+            if (isDel) continue;
+            const safeKey = getRecordCloudKey(col, item);
+            if (safeKey && !known[safeKey]) return true;
+        }
+        const arch = (localState.archivedRecords && localState.archivedRecords[col]) || {};
+        for (const k of Object.keys(arch)) {
+            const safeKey = getRecordCloudKey(col, arch[k]) || toFirebaseSafeKey(k);
+            if (safeKey && !known[safeKey]) return true;
+        }
+    }
+
     return false;
+}
+
+/**
+ * Builds an atomic multi-path Firebase patch containing ONLY records that are new,
+ * modified, or newly soft-archived compared to cloudDigests.
+ * Never overwrites untouched records from other devices!
+ */
+export function buildPerRecordDeltaPatch(localState, cloudDigests = {}, lastScalars = null, options = {}) {
+    const patch = {};
+    const nextDigests = {};
+    let changedCount = 0;
+
+    LEDGER_COLLECTIONS.forEach(col => {
+        const knownColDigests = (cloudDigests && cloudDigests[col]) ? cloudDigests[col] : {};
+        nextDigests[col] = { ...knownColDigests };
+        const type = COLLECTION_TO_TYPE[col];
+        const emittedKeys = new Set();
+
+        const activeList = Array.isArray(localState[col]) ? localState[col] : [];
+        activeList.forEach(item => {
+            if (!item || typeof item !== 'object') return;
+            const deleted = col === 'customers' ? isCustItemDeleted(item) : isItemDeleted(item, type);
+            if (deleted) return;
+            const safeKey = getRecordCloudKey(col, item);
+            if (!safeKey) return;
+            emittedKeys.add(safeKey);
+
+            const cleanItem = sanitizeForFirebase(item);
+            if (cleanItem && cleanItem._deleted) delete cleanItem._deleted;
+            const digest = computeRecordDigest(cleanItem);
+            if (knownColDigests[safeKey] !== digest) {
+                patch[`ledger/${col}/${safeKey}`] = cleanItem;
+                nextDigests[col][safeKey] = digest;
+                changedCount++;
+            }
+        });
+
+        const archivedBucket = (localState.archivedRecords && localState.archivedRecords[col]) ? localState.archivedRecords[col] : {};
+        Object.keys(archivedBucket).forEach(rawKey => {
+            const archItem = archivedBucket[rawKey];
+            if (!archItem || typeof archItem !== 'object') return;
+            const safeKey = getRecordCloudKey(col, archItem) || toFirebaseSafeKey(rawKey);
+            if (!safeKey || emittedKeys.has(safeKey)) return;
+
+            const cleanArch = sanitizeForFirebase({
+                ...archItem,
+                _deleted: true,
+                deletedAt: archItem.deletedAt || Date.now()
+            });
+            const digest = computeRecordDigest(cleanArch);
+            if (knownColDigests[safeKey] !== digest) {
+                patch[`ledger/${col}/${safeKey}`] = cleanArch;
+                nextDigests[col][safeKey] = digest;
+                changedCount++;
+            }
+        });
+    });
+
+    // Scalar settings
+    const currentScalars = {
+        clearedDayBookEntries: sanitizeForFirebase(localState.clearedDayBookEntries || []),
+        dayBookOpeningBalance: Number(localState.dayBookOpeningBalance || 0),
+        dayBookOpeningExpense: Number(localState.dayBookOpeningExpense || 0),
+        appPin: String(localState.appPin || '1234')
+    };
+
+    const scalarChanged = !lastScalars ||
+        JSON.stringify(currentScalars.clearedDayBookEntries) !== JSON.stringify(lastScalars.clearedDayBookEntries || []) ||
+        currentScalars.dayBookOpeningBalance !== Number(lastScalars.dayBookOpeningBalance || 0) ||
+        currentScalars.dayBookOpeningExpense !== Number(lastScalars.dayBookOpeningExpense || 0) ||
+        currentScalars.appPin !== String(lastScalars.appPin || '1234');
+
+    if (scalarChanged || options.forceMeta) {
+        patch['clearedDayBookEntries'] = currentScalars.clearedDayBookEntries;
+        patch['dayBookOpeningBalance'] = currentScalars.dayBookOpeningBalance;
+        patch['dayBookOpeningExpense'] = currentScalars.dayBookOpeningExpense;
+        patch['appPin'] = currentScalars.appPin;
+    }
+
+    // Tombstone IDs (strictly ID-only, for backward awareness)
+    const cleanDeletedIds = Array.from(localState.deletedRecordIds || [])
+        .map(sanitizeTombstoneKey)
+        .filter(k =>
+            k &&
+            !k.startsWith('custname_') &&
+            !k.startsWith('prodname_') &&
+            !k.startsWith('pkgname_') &&
+            !k.startsWith('exp_fp_') &&
+            !k.startsWith('purch_fp_') &&
+            !isBareBillNo(k)
+        )
+        .slice(-2000);
+
+    if (changedCount > 0 || scalarChanged || options.forceMeta) {
+        patch['_deletedIds'] = cleanDeletedIds;
+        patch['_meta'] = {
+            clientId: myFiaClientId,
+            updatedAt: Date.now(),
+            appVersion: APP_VERSION,
+            minSupportedVersion: MIN_SUPPORTED_VERSION,
+            schemaVersion: 2
+        };
+    }
+
+    return {
+        patch,
+        changedCount,
+        scalarChanged,
+        nextDigests,
+        nextScalars: currentScalars
+    };
 }
 
 let autoPushTimer = null;
@@ -626,9 +972,11 @@ export function buildSyncPayload() {
             return memArray.filter(filterFn);
         }
         try {
-            const stored = JSON.parse(localStorage.getItem(storageKey) || '[]');
-            if (Array.isArray(stored)) {
-                return stored.filter(filterFn);
+            if (typeof localStorage !== 'undefined') {
+                const stored = JSON.parse(localStorage.getItem(storageKey) || '[]');
+                if (Array.isArray(stored)) {
+                    return stored.filter(filterFn);
+                }
             }
         } catch(e) {}
         return [];
@@ -655,12 +1003,23 @@ export function buildSyncPayload() {
             unmarkAllActiveLocalRecords();
             return Array.from(state.deletedRecordIds)
                 .map(sanitizeTombstoneKey)
-                .filter(k => k && !k.startsWith('custname_') && !isBareBillNo(k))
+                .filter(k =>
+                    k &&
+                    !k.startsWith('custname_') &&
+                    !k.startsWith('prodname_') &&
+                    !k.startsWith('pkgname_') &&
+                    !k.startsWith('exp_fp_') &&
+                    !k.startsWith('purch_fp_') &&
+                    !isBareBillNo(k)
+                )
                 .slice(-2000);
         })(),
         _meta: {
             clientId: myFiaClientId,
-            updatedAt: Date.now()
+            updatedAt: Date.now(),
+            appVersion: APP_VERSION,
+            minSupportedVersion: MIN_SUPPORTED_VERSION,
+            schemaVersion: 2
         }
     };
 }
@@ -669,6 +1028,24 @@ let _renderAllThrottleTimer = null;
 
 export function applyCloudData(data, isRealtimeEvent = false) {
     if (!data) return;
+
+    // Version lock enforcement: block stale cached clients if cloud requires a newer version
+    if (data._meta && isClientOutdatedAgainstMeta(data._meta, APP_VERSION)) {
+        isCloudWriteBlockedByVersion = true;
+        updateSyncStatus(false, `Update Required (v${data._meta.minSupportedVersion}) • Tap Version`);
+        if (typeof window !== 'undefined' && !hasPromptedVersionUpgrade) {
+            hasPromptedVersionUpgrade = true;
+            console.warn(`[Version Lock] Client v${APP_VERSION} is older than required v${data._meta.minSupportedVersion}. Cloud writes paused.`);
+            if (typeof window.forceAppUpdate === 'function') {
+                setTimeout(() => {
+                    try { window.forceAppUpdate(); } catch(e) {}
+                }, 300);
+            }
+        }
+    } else {
+        isCloudWriteBlockedByVersion = false;
+    }
+
     if (isRealtimeEvent && data._meta && data._meta.clientId === myFiaClientId) {
         return;
     }
@@ -676,12 +1053,22 @@ export function applyCloudData(data, isRealtimeEvent = false) {
         lastLocalCloudUpdatedAt = Math.max(lastLocalCloudUpdatedAt, Number(data._meta.updatedAt || 0));
     }
 
-    // Detect un-pushed local items or newer timestamps before updating local state
+    lastKnownCloudData = data;
+    const normalizedCloud = normalizeCloudSnapshotToCollections(data);
+    lastCloudLedgerDigests = normalizedCloud.ledgerDigests;
+    lastCloudScalarSnapshot = {
+        clearedDayBookEntries: sanitizeForFirebase(
+            Array.isArray(data.clearedDayBookEntries) ? data.clearedDayBookEntries : Object.values(data.clearedDayBookEntries || {})
+        ),
+        dayBookOpeningBalance: Number(data.dayBookOpeningBalance || 0),
+        dayBookOpeningExpense: Number(data.dayBookOpeningExpense || 0),
+        appPin: String(data.appPin || '1234')
+    };
+
     const hasLS = typeof localStorage !== 'undefined';
     const hadPendingFlag = hasLS && localStorage.getItem('fia_has_pending_sync') === 'true';
     const localHasAdditions = detectLocalUnsynced(state, data);
 
-    // Mark initial cloud merge active before running normalizeCustomerRecords -> auditAndRepairCustomerBalances
     hasCompletedInitialCloudSync = true;
     hasSettledInitialPull = true;
     if (typeof window !== 'undefined') {
@@ -689,19 +1076,43 @@ export function applyCloudData(data, isRealtimeEvent = false) {
         window._fiaInitialCloudPullSettled = true;
     }
 
-    // 1. Ingest remote tombstones (strictly excluding customer names and bare bill numbers)
+    // 1. Ingest remote tombstones (strictly ID-only) & soft-archived records from ledger
     const remoteDeleted = Array.isArray(data._deletedIds) ? data._deletedIds : (Array.isArray(data._deletedKeys) ? data._deletedKeys : []);
     remoteDeleted.forEach(k => {
         const cleanKey = sanitizeTombstoneKey(k);
-        if (cleanKey && !cleanKey.startsWith('custname_') && !isBareBillNo(cleanKey)) {
+        if (
+            cleanKey &&
+            !cleanKey.startsWith('custname_') &&
+            !cleanKey.startsWith('prodname_') &&
+            !cleanKey.startsWith('pkgname_') &&
+            !cleanKey.startsWith('exp_fp_') &&
+            !cleanKey.startsWith('purch_fp_') &&
+            !isBareBillNo(cleanKey)
+        ) {
             state.deletedRecordIds.add(cleanKey);
         }
     });
+
+    LEDGER_COLLECTIONS.forEach(col => {
+        const archMap = normalizedCloud.archivedByCollection[col] || {};
+        Object.keys(archMap).forEach(safeKey => {
+            const archRec = archMap[safeKey];
+            if (!archRec) return;
+            archiveSoftDeletedRecord(col, archRec);
+            if (archRec.id) {
+                const cleanId = sanitizeTombstoneKey(archRec.id);
+                if (cleanId) state.deletedRecordIds.add(cleanId);
+            }
+        });
+    });
+
     if (hasLS) {
         try {
             localStorage.setItem('fia_deleted_ids', JSON.stringify(Array.from(state.deletedRecordIds)));
         } catch(e) {}
     }
+
+    const cloudCols = normalizedCloud.collections;
 
     // 1.5 Revive any non-cancelled Cocos Bakery records not yet v5-repaired if accidentally tombstoned
     const isCocosDbName = (n) => {
@@ -733,8 +1144,8 @@ export function applyCloudData(data, isRealtimeEvent = false) {
             }
         });
     };
-    reviveCocosFromList(data.customers, false);
-    reviveCocosFromList(data.cosSales, true);
+    reviveCocosFromList(cloudCols.customers, false);
+    reviveCocosFromList(cloudCols.cosSales, true);
     reviveCocosFromList(state.customers, false);
     reviveCocosFromList(state.cosSales, true);
     if (hasLS) {
@@ -743,7 +1154,7 @@ export function applyCloudData(data, isRealtimeEvent = false) {
         } catch(e) {}
     }
 
-    // 2. Immediately purge any locally stored items that match tombstones
+    // 2. Purge locally stored items that match explicit tombstones
     state.products = (state.products || []).filter(p => !isItemDeleted(p, 'product'));
     state.cosProducts = (state.cosProducts || []).filter(p => !isItemDeleted(p, 'cosProduct'));
     state.customers = (state.customers || []).filter(c => !isCustItemDeleted(c));
@@ -757,19 +1168,20 @@ export function applyCloudData(data, isRealtimeEvent = false) {
     state.orders = (state.orders || []).filter(o => !isItemDeleted(o, 'order'));
     state.orderNotes = (state.orderNotes || []).filter(n => !isItemDeleted(n, 'orderNote'));
 
-    // 3. Safe bidirectional union: local unsaved records are preserved, tombstoned cloud items are filtered out
-    state.products = mergeInventoryProducts(state.products, data.products);
-    state.cosProducts = mergeInventoryProducts(state.cosProducts, data.cosProducts);
-    state.customers = mergeCustomerBills(state.customers, data.customers);
-    state.purchases = mergeCollection(state.purchases, data.purchases, 'id');
-    state.expenses = mergeCollection(state.expenses, data.expenses, 'id');
-    state.cosPurchases = mergeCollection(state.cosPurchases, data.cosPurchases, 'id');
-    state.cosSales = mergeCosSales(state.cosSales, data.cosSales);
-    state.packages = mergeInventoryProducts(state.packages, data.packages);
-    state.stockReturns = mergeCollection(state.stockReturns, data.stockReturns, 'id');
-    state.demands = mergeCollection(state.demands, data.demands, 'id');
-    state.orders = mergeCollection(state.orders, data.orders, 'id');
-    state.orderNotes = mergeCollection(state.orderNotes, data.orderNotes, 'id');
+    // 3. Safe bidirectional union across all collections
+    state.products = mergeInventoryProducts(state.products, cloudCols.products);
+    state.cosProducts = mergeInventoryProducts(state.cosProducts, cloudCols.cosProducts);
+    state.customers = mergeCustomerBills(state.customers, cloudCols.customers);
+    state.purchases = mergeCollection(state.purchases, cloudCols.purchases, 'id');
+    state.expenses = mergeCollection(state.expenses, cloudCols.expenses, 'id');
+    state.cosPurchases = mergeCollection(state.cosPurchases, cloudCols.cosPurchases, 'id');
+    state.cosSales = mergeCosSales(state.cosSales, cloudCols.cosSales);
+    state.packages = mergeInventoryProducts(state.packages, cloudCols.packages);
+    state.stockReturns = mergeCollection(state.stockReturns, cloudCols.stockReturns, 'id');
+    state.demands = mergeCollection(state.demands, cloudCols.demands, 'id');
+    state.orders = mergeCollection(state.orders, cloudCols.orders, 'id');
+    state.orderNotes = mergeCollection(state.orderNotes, cloudCols.orderNotes, 'id');
+    ensureStableTransactionIds();
     normalizeLoadedProducts();
     normalizeCustomerRecords();
     normalizePurchases();
@@ -784,36 +1196,44 @@ export function applyCloudData(data, isRealtimeEvent = false) {
 
     saveLocalStateSafely();
     state.isFirebaseConnected = true;
-    updateSyncStatus(true, 'Cloud Data Synchronized');
+    if (!isCloudWriteBlockedByVersion) {
+        updateSyncStatus(true, 'Cloud Data Synchronized');
+    }
 
-    // Dynamically refresh billing form numbers (CLN-xxxx and COS-xxxx)
     updateBillingFormDisplays();
 
-    // If local device has additions or edits not present in Cloud, immediately auto-push to Cloud!
-    if (hadPendingFlag || localHasAdditions) {
-        console.log('[Sync Engine] Local additions or updates detected not yet in Cloud. Auto-pushing to Firebase...');
-        if (typeof localStorage !== 'undefined') {
+    // Auto-push local additions or promote legacy records into fia_data/ledger
+    if (!isCloudWriteBlockedByVersion && (hadPendingFlag || localHasAdditions || !normalizedCloud.hasLedgerNode)) {
+        console.log('[Sync Engine] Local additions or ledger migration pending. Scheduling atomic delta sync...');
+        if (hasLS) {
             localStorage.setItem('fia_has_pending_sync', 'true');
         }
         queueAutoPushToFirebase();
     }
 
-    if (_renderAllThrottleTimer) clearTimeout(_renderAllThrottleTimer);
-    _renderAllThrottleTimer = setTimeout(() => {
-        _renderAllThrottleTimer = null;
-        if (window.renderAll) window.renderAll();
-        if (typeof window.renderAccounts === 'function') window.renderAccounts();
-        if (window.__fiaSalesHistoryFilter === 'customer') {
-            if (typeof window.renderCustomerSalesHistory === 'function') window.renderCustomerSalesHistory();
-        } else {
-            if (window.renderSalesHistory) window.renderSalesHistory();
-        }
-        if (window.updateStockReturnDropdowns) window.updateStockReturnDropdowns();
-        if (window.renderStockReturnHistory) window.renderStockReturnHistory();
-        if (typeof window.renderConsolidatedStockReport === 'function') window.renderConsolidatedStockReport();
-        if (typeof window.renderPackageConsolidationReport === 'function') window.renderPackageConsolidationReport();
-        if (typeof window.renderDno === 'function') window.renderDno();
-    }, 120);
+    // Trigger automatic daily cloud backup check once per day
+    if (!isCloudWriteBlockedByVersion && typeof navigator !== 'undefined' && navigator.onLine) {
+        ensureDailyCloudBackup(data).catch(() => {});
+    }
+
+    if (typeof window !== 'undefined') {
+        if (_renderAllThrottleTimer) clearTimeout(_renderAllThrottleTimer);
+        _renderAllThrottleTimer = setTimeout(() => {
+            _renderAllThrottleTimer = null;
+            if (window.renderAll) window.renderAll();
+            if (typeof window.renderAccounts === 'function') window.renderAccounts();
+            if (window.__fiaSalesHistoryFilter === 'customer') {
+                if (typeof window.renderCustomerSalesHistory === 'function') window.renderCustomerSalesHistory();
+            } else {
+                if (window.renderSalesHistory) window.renderSalesHistory();
+            }
+            if (window.updateStockReturnDropdowns) window.updateStockReturnDropdowns();
+            if (window.renderStockReturnHistory) window.renderStockReturnHistory();
+            if (typeof window.renderConsolidatedStockReport === 'function') window.renderConsolidatedStockReport();
+            if (typeof window.renderPackageConsolidationReport === 'function') window.renderPackageConsolidationReport();
+            if (typeof window.renderDno === 'function') window.renderDno();
+        }, 120);
+    }
 }
 
 export function updateBillingFormDisplays() {
@@ -842,19 +1262,42 @@ let isSyncing = false;
 let queuedSync = false;
 
 export async function fetchDirectCloudData() {
-    if (!navigator.onLine) return null;
+    if (typeof navigator === 'undefined' || !navigator.onLine) return null;
     try {
-        let token = null;
-        try {
-            const user = await (ensureFirebaseAuth ? ensureFirebaseAuth().catch(() => null) : Promise.resolve(null));
-            if (user && typeof user.getIdToken === 'function') {
-                token = await user.getIdToken();
-            }
-        } catch (authErr) {}
+        const token = await getFirebaseAuthToken();
+        const authQuery = token ? `?auth=${encodeURIComponent(token)}` : '';
 
-        const baseUrl = 'https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data.json';
-        const url = token ? `${baseUrl}?auth=${encodeURIComponent(token)}` : baseUrl;
-        const res = await fetch(url, { cache: 'no-store' });
+        // Check _meta first: if schemaVersion >= 2, fetch only active nodes (skips _backups!)
+        const metaRes = await fetch(`https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data/_meta.json${authQuery}`, { cache: 'no-store' });
+        let meta = null;
+        if (metaRes.ok) {
+            meta = await metaRes.json();
+        } else if (metaRes.status === 401 || metaRes.status === 403) {
+            throw new Error('PERMISSION_DENIED');
+        }
+
+        if (meta && Number(meta.schemaVersion || 0) >= 2) {
+            const paths = ['ledger', 'clearedDayBookEntries', 'dayBookOpeningBalance', 'dayBookOpeningExpense', 'appPin', '_deletedIds'];
+            const responses = await Promise.all(paths.map(p =>
+                fetch(`https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data/${p}.json${authQuery}`, { cache: 'no-store' })
+                    .then(r => {
+                        if (r.status === 401 || r.status === 403) throw new Error('PERMISSION_DENIED');
+                        return r.ok ? r.json() : null;
+                    })
+            ));
+            return {
+                _meta: meta,
+                ledger: responses[0] || {},
+                clearedDayBookEntries: responses[1] || [],
+                dayBookOpeningBalance: responses[2] ?? 0,
+                dayBookOpeningExpense: responses[3] ?? 0,
+                appPin: responses[4] || '1234',
+                _deletedIds: responses[5] || []
+            };
+        }
+
+        const baseUrl = `https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data.json${authQuery}`;
+        const res = await fetch(baseUrl, { cache: 'no-store' });
         if (!res.ok) {
             console.warn('[Sync Engine] Direct REST fetch status:', res.status);
             if (res.status === 401 || res.status === 403) {
@@ -871,16 +1314,9 @@ export async function fetchDirectCloudData() {
 }
 
 export async function fetchDirectCloudMeta() {
-    if (!navigator.onLine) return null;
+    if (typeof navigator === 'undefined' || !navigator.onLine) return null;
     try {
-        let token = null;
-        try {
-            const user = await (ensureFirebaseAuth ? ensureFirebaseAuth().catch(() => null) : Promise.resolve(null));
-            if (user && typeof user.getIdToken === 'function') {
-                token = await user.getIdToken();
-            }
-        } catch (authErr) {}
-
+        const token = await getFirebaseAuthToken();
         const baseUrl = 'https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data/_meta.json';
         const url = token ? `${baseUrl}?auth=${encodeURIComponent(token)}` : baseUrl;
         const res = await fetch(url, { cache: 'no-store' });
@@ -895,26 +1331,19 @@ export async function fetchDirectCloudMeta() {
     }
 }
 
-export async function pushDirectCloudData(payload) {
-    if (!navigator.onLine) return false;
+export async function patchDirectCloudData(patchObj) {
+    if (typeof navigator === 'undefined' || !navigator.onLine) return false;
     try {
-        let token = null;
-        try {
-            const user = await (ensureFirebaseAuth ? ensureFirebaseAuth().catch(() => null) : Promise.resolve(null));
-            if (user && typeof user.getIdToken === 'function') {
-                token = await user.getIdToken();
-            }
-        } catch (authErr) {}
-
+        const token = await getFirebaseAuthToken();
         const baseUrl = 'https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data.json';
         const url = token ? `${baseUrl}?auth=${encodeURIComponent(token)}` : baseUrl;
         const res = await fetch(url, {
-            method: 'PUT',
+            method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload)
+            body: JSON.stringify(patchObj)
         });
         if (!res.ok) {
-            console.warn('[Sync Engine] Direct REST push status:', res.status);
+            console.warn('[Sync Engine] Direct REST PATCH status:', res.status);
             if (res.status === 401 || res.status === 403) {
                 throw new Error('PERMISSION_DENIED');
             }
@@ -923,12 +1352,201 @@ export async function pushDirectCloudData(payload) {
         return true;
     } catch (e) {
         if (String(e?.message).includes('PERMISSION')) throw e;
-        console.warn('[Sync Engine] Direct REST push notice:', e);
+        console.warn('[Sync Engine] Direct REST PATCH notice:', e);
         return false;
     }
 }
 
-export function syncToFirebase() {
+// Retained export name for compatibility, now uses atomic PATCH instead of destructive PUT
+export async function pushDirectCloudData(patchOrPayload) {
+    return patchDirectCloudData(patchOrPayload);
+}
+
+async function writeCloudPathWithFallback(subPath, value, useSiblingRoot = false) {
+    const cleanSub = String(subPath || '').replace(/^\/+/, '');
+    const fullRefPath = useSiblingRoot ? cleanSub : `fia_data/${cleanSub}`;
+    const cleanVal = sanitizeForFirebase(value);
+
+    if (typeof window !== 'undefined' && window.FB_DB) {
+        try {
+            const p = window.FB_DB.ref(fullRefPath).set(cleanVal);
+            const t = new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 8000));
+            await Promise.race([p, t]);
+            return true;
+        } catch (err) {
+            if (String(err?.message || err?.code || '').toUpperCase().includes('PERMISSION')) {
+                return false;
+            }
+        }
+    }
+
+    try {
+        const token = await getFirebaseAuthToken();
+        const baseUrl = `https://fia-clean-and-care-default-rtdb.firebaseio.com/${fullRefPath}.json`;
+        const url = token ? `${baseUrl}?auth=${encodeURIComponent(token)}` : baseUrl;
+        const res = await fetch(url, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(cleanVal)
+        });
+        return res.ok;
+    } catch (e) {
+        return false;
+    }
+}
+
+async function readCloudPathWithFallback(subPath, useSiblingRoot = false) {
+    const cleanSub = String(subPath || '').replace(/^\/+/, '');
+    const fullRefPath = useSiblingRoot ? cleanSub : `fia_data/${cleanSub}`;
+    try {
+        const token = await getFirebaseAuthToken();
+        const baseUrl = `https://fia-clean-and-care-default-rtdb.firebaseio.com/${fullRefPath}.json`;
+        const url = token ? `${baseUrl}?auth=${encodeURIComponent(token)}` : baseUrl;
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) return null;
+        return await res.json();
+    } catch (e) {
+        return null;
+    }
+}
+
+async function ensurePreMigrationBackupIfNeeded(rawCloudData) {
+    if (hasEnsuredPreMigrationBackup) return;
+    if (!rawCloudData || typeof rawCloudData !== 'object') return;
+    if (rawCloudData.ledger && rawCloudData._meta && Number(rawCloudData._meta.schemaVersion || 0) >= 2) {
+        hasEnsuredPreMigrationBackup = true;
+        return;
+    }
+
+    const existingBackup = await readCloudPathWithFallback('_backups/pre_v53_migration');
+    if (existingBackup) {
+        hasEnsuredPreMigrationBackup = true;
+        return;
+    }
+
+    const cleanSnapshot = sanitizeForFirebase({ ...rawCloudData });
+    if (cleanSnapshot && typeof cleanSnapshot === 'object') {
+        delete cleanSnapshot._backups;
+    }
+    const backupEnvelope = {
+        backupVersion: 2,
+        reason: 'pre_v53_migration_safety_snapshot',
+        createdAt: new Date().toISOString(),
+        data: cleanSnapshot
+    };
+
+    await writeCloudPathWithFallback('_backups/pre_v53_migration', backupEnvelope, false);
+    // Best-effort sibling backup (isolated from fia_data)
+    await writeCloudPathWithFallback('fia_backups/pre_v53_migration', backupEnvelope, true);
+    hasEnsuredPreMigrationBackup = true;
+}
+
+/**
+ * Automatic Daily Cloud Backup (runs at most once per local calendar day).
+ * Never overwrites an existing backup for today, and retains up to 30 days.
+ */
+export async function ensureDailyCloudBackup(cloudDataRef = null, options = {}) {
+    if (isCreatingDailyBackup) return false;
+    if (typeof navigator === 'undefined' || !navigator.onLine) return false;
+    if (isCloudWriteBlockedByVersion) return false;
+
+    const todayKey = options.dateKey || getLocalDateKey();
+    const hasLS = typeof localStorage !== 'undefined';
+    if (!options.force && hasLS && localStorage.getItem('fia_last_cloud_backup_date') === todayKey) {
+        return true;
+    }
+
+    isCreatingDailyBackup = true;
+    try {
+        const backupId = `daily_${todayKey}`;
+        const existingToday = options.checkExistingFn
+            ? await options.checkExistingFn(backupId)
+            : await readCloudPathWithFallback(`_backups/${backupId}`);
+
+        if (existingToday) {
+            if (hasLS) localStorage.setItem('fia_last_cloud_backup_date', todayKey);
+            return true;
+        }
+
+        const snapshotPayload = buildSyncPayload();
+        const backupRecord = {
+            backupVersion: 2,
+            app: 'FIA CLEAN & CARE',
+            appVersion: APP_VERSION,
+            snapshotDate: todayKey,
+            createdAt: new Date().toISOString(),
+            clientId: myFiaClientId,
+            data: sanitizeForFirebase(snapshotPayload)
+        };
+
+        let wrote = false;
+        if (options.writeFn) {
+            wrote = await options.writeFn(backupId, backupRecord);
+        } else {
+            wrote = await writeCloudPathWithFallback(`_backups/${backupId}`, backupRecord, false);
+            // Best-effort isolated sibling copy
+            writeCloudPathWithFallback(`fia_backups/${backupId}`, backupRecord, true).catch(() => {});
+        }
+
+        if (wrote) {
+            if (hasLS) localStorage.setItem('fia_last_cloud_backup_date', todayKey);
+            // Prune daily backups older than 30 days (shallow key check only)
+            if (!options.skipPrune) {
+                try {
+                    const token = await getFirebaseAuthToken();
+                    const baseUrl = 'https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data/_backups.json';
+                    const url = token ? `${baseUrl}?shallow=true&auth=${encodeURIComponent(token)}` : `${baseUrl}?shallow=true`;
+                    const res = await fetch(url, { cache: 'no-store' });
+                    if (res.ok) {
+                        const keysObj = await res.json();
+                        if (keysObj && typeof keysObj === 'object') {
+                            const dailyKeys = Object.keys(keysObj).filter(k => /^daily_\d{4}-\d{2}-\d{2}$/.test(k)).sort();
+                            while (dailyKeys.length > 30) {
+                                const oldest = dailyKeys.shift();
+                                const delUrl = token
+                                    ? `https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data/_backups/${oldest}.json?auth=${encodeURIComponent(token)}`
+                                    : `https://fia-clean-and-care-default-rtdb.firebaseio.com/fia_data/_backups/${oldest}.json`;
+                                fetch(delUrl, { method: 'DELETE' }).catch(() => {});
+                            }
+                        }
+                    }
+                } catch (pruneErr) {}
+            }
+        }
+        return wrote;
+    } catch (e) {
+        console.warn('[Backup Engine] Daily cloud backup notice:', e);
+        return false;
+    } finally {
+        isCreatingDailyBackup = false;
+    }
+}
+
+async function applyMultiPathUpdate(patchObj) {
+    if (!patchObj || Object.keys(patchObj).length === 0) return true;
+    const cleanPatch = sanitizeForFirebase(patchObj);
+
+    if (typeof window === 'undefined' || !window.FB_DB) {
+        const ok = await patchDirectCloudData(cleanPatch);
+        if (!ok) throw new Error('Direct REST PATCH failed');
+        return true;
+    }
+
+    const writePromise = window.FB_DB.ref('fia_data').update(cleanPatch);
+    const writeTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Firebase update timeout (network slow)')), 8000));
+    return Promise.race([writePromise, writeTimeout]).catch(sdkErr => {
+        if (String(sdkErr?.message || sdkErr?.code || '').toUpperCase().includes('PERMISSION')) {
+            throw sdkErr;
+        }
+        console.warn('[Sync Engine] SDK update stalled or timed out. Falling back to direct HTTPS REST PATCH...', sdkErr);
+        return patchDirectCloudData(cleanPatch).then(ok => {
+            if (ok) return true;
+            throw sdkErr;
+        });
+    });
+}
+
+export async function syncToFirebase(options = {}) {
     ensureStableTransactionIds();
     saveLocalStateSafely();
     createAutomaticLocalBackup();
@@ -937,54 +1555,114 @@ export function syncToFirebase() {
         localStorage.setItem('fia_has_pending_sync', 'true');
     }
 
+    if (isCloudWriteBlockedByVersion) {
+        updateSyncStatus(false, 'Update Required • Tap Version');
+        isSyncing = false;
+        return false;
+    }
+
     if (typeof navigator === 'undefined' || !navigator.onLine) {
         state.isFirebaseConnected = false;
         updateSyncStatus(false, 'Working under offline mode');
         isSyncing = false;
-        return Promise.resolve(true);
+        return true;
     }
 
     if (isSyncing) {
         queuedSync = true;
-        return Promise.resolve(true);
+        return true;
     }
 
     isSyncing = true;
 
-    // Direct push: Push current local state and tombstones directly without re-fetching stale cloud records
-    const payload = buildSyncPayload();
-
-    const authReady = ensureFirebaseAuth ? ensureFirebaseAuth().catch(() => null) : Promise.resolve(null);
-
-    return authReady.then(() => {
-        if (!window.FB_DB) {
-            return pushDirectCloudData(payload).then(ok => {
-                if (!ok) throw new Error('Direct REST push failed');
-                return true;
-            });
+    try {
+        // Pre-Push Pull Guard: never push from a cold device before merging cloud state
+        if (!hasSettledInitialPull && !options.skipInitialPullGuard) {
+            await pullFromFirebase();
+            if (isCloudWriteBlockedByVersion) {
+                isSyncing = false;
+                return false;
+            }
         }
-        const writePromise = window.FB_DB.ref('fia_data').set(payload);
-        // Fast 8s timeout for mobile data / high latency networks before direct REST fallback
-        const writeTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Firebase write timeout (network slow)')), 8000));
-        return Promise.race([writePromise, writeTimeout]).catch(sdkErr => {
-            console.warn('[Sync Engine] SDK write stalled or timed out. Falling back to direct HTTPS REST PUT...', sdkErr);
-            return pushDirectCloudData(payload).then(ok => {
-                if (ok) return true;
-                throw sdkErr;
+
+        if (lastKnownCloudData && !hasEnsuredPreMigrationBackup) {
+            await ensurePreMigrationBackupIfNeeded(lastKnownCloudData);
+        }
+
+        const authReady = ensureFirebaseAuth ? ensureFirebaseAuth().catch(() => null) : Promise.resolve(null);
+        await authReady;
+
+        if (options.replaceAllLedger === true) {
+            // Explicit user-confirmed restore: archive current cloud state first, then replace ledger cleanly
+            const preRestoreSnap = await fetchDirectCloudData().catch(() => null);
+            if (preRestoreSnap) {
+                await writeCloudPathWithFallback(`_backups/pre_restore_${Date.now()}`, {
+                    backupVersion: 2,
+                    reason: 'pre_manual_restore',
+                    createdAt: new Date().toISOString(),
+                    data: sanitizeForFirebase(preRestoreSnap)
+                }, false);
+            }
+            const nextLedger = {};
+            const nextDigests = {};
+            LEDGER_COLLECTIONS.forEach(col => {
+                nextLedger[col] = {};
+                nextDigests[col] = {};
+                const type = COLLECTION_TO_TYPE[col];
+                (state[col] || []).forEach(item => {
+                    if (!item) return;
+                    const deleted = col === 'customers' ? isCustItemDeleted(item) : isItemDeleted(item, type);
+                    if (deleted) return;
+                    const safeKey = getRecordCloudKey(col, item);
+                    if (!safeKey) return;
+                    const cleanItem = sanitizeForFirebase(item);
+                    nextLedger[col][safeKey] = cleanItem;
+                    nextDigests[col][safeKey] = computeRecordDigest(cleanItem);
+                });
             });
-        });
-    })
-    .then(function() {
+            const replacePatch = {
+                ledger: nextLedger,
+                clearedDayBookEntries: sanitizeForFirebase(state.clearedDayBookEntries || []),
+                dayBookOpeningBalance: Number(state.dayBookOpeningBalance || 0),
+                dayBookOpeningExpense: Number(state.dayBookOpeningExpense || 0),
+                appPin: String(state.appPin || '1234'),
+                _deletedIds: [],
+                _meta: {
+                    clientId: myFiaClientId,
+                    updatedAt: Date.now(),
+                    appVersion: APP_VERSION,
+                    minSupportedVersion: MIN_SUPPORTED_VERSION,
+                    schemaVersion: 2
+                }
+            };
+            await applyMultiPathUpdate(replacePatch);
+            lastCloudLedgerDigests = nextDigests;
+            lastCloudScalarSnapshot = {
+                clearedDayBookEntries: replacePatch.clearedDayBookEntries,
+                dayBookOpeningBalance: replacePatch.dayBookOpeningBalance,
+                dayBookOpeningExpense: replacePatch.dayBookOpeningExpense,
+                appPin: replacePatch.appPin
+            };
+        } else {
+            const forceMeta = !lastKnownCloudData || !lastKnownCloudData._meta || Number(lastKnownCloudData._meta.schemaVersion || 0) < 2;
+            const delta = buildPerRecordDeltaPatch(state, lastCloudLedgerDigests, lastCloudScalarSnapshot, { forceMeta });
+            if (Object.keys(delta.patch).length > 0) {
+                await applyMultiPathUpdate(delta.patch);
+                lastCloudLedgerDigests = delta.nextDigests;
+                lastCloudScalarSnapshot = delta.nextScalars;
+            }
+        }
+
         lastLocalCloudUpdatedAt = Date.now();
-        if (typeof localStorage !== 'undefined') {
+        if (hasLS) {
             localStorage.removeItem('fia_has_pending_sync');
         }
         state.isFirebaseConnected = true;
         updateSyncStatus(true, 'Cloud Data Synchronized');
         updateBillingFormDisplays();
+        ensureDailyCloudBackup(lastKnownCloudData).catch(() => {});
         return true;
-    })
-    .catch(function(err) {
+    } catch (err) {
         console.warn("Firebase write error or timeout notice:", err);
         const errStr = String(err?.message || err?.code || err || '').toUpperCase();
         if (errStr.includes('PERMISSION') || errStr.includes('AUTH')) {
@@ -994,7 +1672,7 @@ export function syncToFirebase() {
             if (ensureFirebaseAuth) {
                 ensureFirebaseAuth().then(u => {
                     if (u) {
-                        syncToFirebase();
+                        syncToFirebase(options);
                     } else {
                         updateSyncStatus(false, 'Cloud Auth Required • Tap Settings');
                     }
@@ -1004,27 +1682,25 @@ export function syncToFirebase() {
             } else {
                 updateSyncStatus(false, 'Cloud Auth Required • Tap Settings');
             }
-        } else if (!navigator.onLine) {
+        } else if (typeof navigator === 'undefined' || !navigator.onLine) {
             state.isFirebaseConnected = false;
             updateSyncStatus(false, 'Working under offline mode');
         } else {
-            // Still online, network was slow or momentary blip - keep pending flag to auto-retry
             updateSyncStatus(null, 'Syncing to Cloud (Retrying)...');
             setTimeout(() => {
-                if (typeof localStorage !== 'undefined' && localStorage.getItem('fia_has_pending_sync') === 'true' && navigator.onLine) {
+                if (hasLS && localStorage.getItem('fia_has_pending_sync') === 'true' && navigator.onLine) {
                     syncToFirebase();
                 }
             }, 3000);
         }
         return false;
-    })
-    .finally(function() {
+    } finally {
         isSyncing = false;
         if (queuedSync) {
             queuedSync = false;
             syncToFirebase();
         }
-    });
+    }
 }
 
 export function pullFromFirebase() {
@@ -1041,14 +1717,13 @@ export function pullFromFirebase() {
         }
     };
 
-    if (!navigator.onLine) {
+    if (typeof navigator === 'undefined' || !navigator.onLine) {
         state.isFirebaseConnected = false;
         updateSyncStatus(false, 'Working under offline mode');
         markPullSettled();
         return Promise.resolve(false);
     }
 
-    // Try direct ultra-fast REST pull first (guaranteed instant response, bypasses mobile WebSocket latency)
     return fetchDirectCloudData().then(restData => {
         if (restData) {
             applyCloudData(restData, false);
@@ -1060,14 +1735,13 @@ export function pullFromFirebase() {
         if (errStr.includes('PERMISSION') || errStr.includes('AUTH')) {
             throw err;
         }
-        if (!window.FB_DB) {
+        if (typeof window === 'undefined' || !window.FB_DB) {
             markPullSettled();
             return false;
         }
         const authReady = ensureFirebaseAuth ? ensureFirebaseAuth().catch(() => null) : Promise.resolve(null);
         return authReady.then(() => {
             const pullPromise = window.FB_DB.ref('fia_data').once('value');
-            // Robust 20s timeout for mobile data / high latency networks
             const pullTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Firebase pull timeout (network slow)')), 20000));
             return Promise.race([pullPromise, pullTimeout]);
         }).then(function(snapshot) {
@@ -1086,7 +1760,7 @@ export function pullFromFirebase() {
                     }
                 }
                 if (state.products.length || state.customers.length || state.cosProducts.length || state.purchases.length) {
-                    syncToFirebase();
+                    syncToFirebase({ skipInitialPullGuard: true });
                 }
                 return false;
             }
@@ -1117,7 +1791,7 @@ export function pullFromFirebase() {
                 markPullSettled();
                 return false;
             }
-        } else if (!navigator.onLine) {
+        } else if (typeof navigator === 'undefined' || !navigator.onLine) {
             state.isFirebaseConnected = false;
             updateSyncStatus(false, 'Working under offline mode');
             markPullSettled();
@@ -1139,11 +1813,16 @@ let realtimeRetryTimeout = null;
 
 let isCheckingRemoteMeta = false;
 export async function checkRemoteTimestampFast() {
-    if (!navigator.onLine || !window.FB_DB || isCheckingRemoteMeta) return;
+    if (typeof navigator === 'undefined' || !navigator.onLine || typeof window === 'undefined' || !window.FB_DB || isCheckingRemoteMeta) return;
     isCheckingRemoteMeta = true;
     try {
         const snap = await window.FB_DB.ref('fia_data/_meta').once('value');
         const meta = snap ? snap.val() : null;
+        if (meta && isClientOutdatedAgainstMeta(meta, APP_VERSION)) {
+            isCloudWriteBlockedByVersion = true;
+            updateSyncStatus(false, `Update Required (v${meta.minSupportedVersion}) • Tap Version`);
+            return;
+        }
         if (meta && meta.clientId !== myFiaClientId) {
             const remoteTime = Number(meta.updatedAt || 0);
             if (remoteTime > lastLocalCloudUpdatedAt) {
@@ -1155,6 +1834,11 @@ export async function checkRemoteTimestampFast() {
     } catch (e) {
         try {
             const restMeta = await fetchDirectCloudMeta();
+            if (restMeta && isClientOutdatedAgainstMeta(restMeta, APP_VERSION)) {
+                isCloudWriteBlockedByVersion = true;
+                updateSyncStatus(false, `Update Required (v${restMeta.minSupportedVersion}) • Tap Version`);
+                return;
+            }
             if (restMeta && restMeta.clientId !== myFiaClientId) {
                 const remoteTime = Number(restMeta.updatedAt || 0);
                 if (remoteTime > lastLocalCloudUpdatedAt) {
@@ -1170,7 +1854,7 @@ export async function checkRemoteTimestampFast() {
 }
 
 export function attachRealtimeListener() {
-    if (!window.FB_DB) return;
+    if (typeof window === 'undefined' || !window.FB_DB) return;
     if (realtimeRetryTimeout) {
         clearTimeout(realtimeRetryTimeout);
         realtimeRetryTimeout = null;
@@ -1190,11 +1874,16 @@ export function attachRealtimeListener() {
         realtimeMetaListenerCallback = null;
     }
 
-    // 1. Ultra-fast lightweight _meta listener (sub-100ms response over WebSocket)
+    // 1. Lightweight _meta listener (sub-100ms response + version lock enforcement)
     realtimeMetaListenerRef = window.FB_DB.ref('fia_data/_meta');
     realtimeMetaListenerCallback = function(snapshot) {
         const meta = snapshot ? snapshot.val() : null;
         if (!meta) return;
+        if (isClientOutdatedAgainstMeta(meta, APP_VERSION)) {
+            isCloudWriteBlockedByVersion = true;
+            updateSyncStatus(false, `Update Required (v${meta.minSupportedVersion}) • Tap Version`);
+            return;
+        }
         if (meta.clientId === myFiaClientId) return;
         const remoteTime = Number(meta.updatedAt || 0);
         if (remoteTime > lastLocalCloudUpdatedAt) {
@@ -1207,20 +1896,22 @@ export function attachRealtimeListener() {
         console.warn('Realtime _meta listener notice:', err);
     });
 
-    // 2. Full fia_data listener (for complete snapshot sync)
-    realtimeListenerRef = window.FB_DB.ref('fia_data');
+    // 2. Per-record ledger listener (never downloads _backups!)
+    realtimeListenerRef = window.FB_DB.ref('fia_data/ledger');
     realtimeListenerCallback = function(snapshot) {
-        const data = snapshot ? snapshot.val() : null;
-        if (data) {
-            applyCloudData(data, true);
+        const ledgerData = snapshot ? snapshot.val() : null;
+        if (ledgerData) {
+            applyCloudData({
+                ...(lastKnownCloudData || {}),
+                ledger: ledgerData
+            }, true);
         }
     };
 
     realtimeListenerRef.on('value', realtimeListenerCallback, function(error) {
         console.warn("Firebase Realtime Read Notice:", error);
         const errStr = String(error?.message || error?.code || error || '').toUpperCase();
-        
-        // Auto-heal / Reconnect if listener encounters error or detachment
+
         if (errStr.includes('PERMISSION') || errStr.includes('AUTH')) {
             console.warn("Firebase PERMISSION_DENIED on realtime listener - re-authenticating...");
             state.isFirebaseConnected = false;
@@ -1238,11 +1929,10 @@ export function attachRealtimeListener() {
             } else {
                 updateSyncStatus(false, 'Cloud Auth Required • Tap Settings');
             }
-        } else if (!navigator.onLine) {
+        } else if (typeof navigator === 'undefined' || !navigator.onLine) {
             state.isFirebaseConnected = false;
             updateSyncStatus(false, 'Working under offline mode');
         } else {
-            // Transient network interruption or socket reset - automatically re-attach!
             console.log('[Sync Engine] Transient realtime listener error. Scheduling auto-reconnect...');
             updateSyncStatus(null, 'Reconnecting to Cloud...');
             realtimeRetryTimeout = setTimeout(() => {
@@ -1256,7 +1946,7 @@ export function attachRealtimeListener() {
 let offlineDebounceTimer = null;
 
 export function startRealtimeSync() {
-    if (!window.FB_DB) {
+    if (typeof window === 'undefined' || !window.FB_DB) {
         updateSyncStatus(false, 'Working under offline mode');
         return;
     }
@@ -1266,9 +1956,8 @@ export function startRealtimeSync() {
         if (ensureFirebaseAuth) {
             ensureFirebaseAuth().then(() => {
                 attachRealtimeListener();
-                // Always pull and merge latest cloud data first so remote bills are never missed
                 pullFromFirebase().then(() => {
-                    if (localStorage.getItem('fia_has_pending_sync') === 'true') {
+                    if (typeof localStorage !== 'undefined' && localStorage.getItem('fia_has_pending_sync') === 'true') {
                         syncToFirebase();
                     }
                 });
@@ -1279,19 +1968,17 @@ export function startRealtimeSync() {
         } else {
             attachRealtimeListener();
             pullFromFirebase().then(() => {
-                if (localStorage.getItem('fia_has_pending_sync') === 'true') {
+                if (typeof localStorage !== 'undefined' && localStorage.getItem('fia_has_pending_sync') === 'true') {
                     syncToFirebase();
                 }
             });
         }
     };
 
-    // Trigger immediate pull and sync on startup if browser is online
     if (navigator.onLine) {
         checkAndSync();
     }
 
-    // Firebase .info/connected listener with debouncing to prevent false offline mode
     window.FB_DB.ref('.info/connected').on('value', function(snap) {
         const isOnline = snap.val() === true;
         if (isOnline) {
@@ -1300,15 +1987,14 @@ export function startRealtimeSync() {
                 offlineDebounceTimer = null;
             }
             state.isFirebaseConnected = true;
-            updateSyncStatus(true, 'Cloud Data Synchronized');
+            if (!isCloudWriteBlockedByVersion) {
+                updateSyncStatus(true, 'Cloud Data Synchronized');
+            }
             checkAndSync();
         } else {
-            // When disconnected, check if browser actually has network connection
             if (navigator.onLine) {
-                // Device has internet, socket is negotiating or reconnecting
                 updateSyncStatus(null, 'Connecting to Cloud Database...');
                 if (!offlineDebounceTimer) {
-                    // Only transition to offline mode if disconnected continuously for > 15s
                     offlineDebounceTimer = setTimeout(() => {
                         if (!state.isFirebaseConnected) {
                             updateSyncStatus(false, 'Working under offline mode');
@@ -1343,7 +2029,6 @@ export function startRealtimeSync() {
         updateSyncStatus(false, 'Working under offline mode');
     });
 
-    // Mobile / Tablet Sleep, Resume & Tab Switching Handlers
     document.addEventListener('visibilitychange', function() {
         if (document.visibilityState === 'visible') {
             console.log('[Sync Engine] App visible/resumed. Refreshing cloud sync...');
@@ -1365,7 +2050,6 @@ export function startRealtimeSync() {
         }
     });
 
-    // Fast Heartbeat Watchdog: runs every 5 seconds to catch dormant/throttled connections
     setInterval(() => {
         if (navigator.onLine && window.FB_DB) {
             if (!realtimeListenerRef || !realtimeMetaListenerRef) {
@@ -1379,14 +2063,13 @@ export function startRealtimeSync() {
         }
     }, 5000);
 
-    // Initial listener attachment and sync
     checkAndSync();
 }
 
 export async function manualCloudSync() {
     updateSyncStatus(null, 'Syncing with Cloud...');
 
-    if (!navigator.onLine) {
+    if (typeof navigator === 'undefined' || !navigator.onLine) {
         updateSyncStatus(false, 'Working under offline mode');
         alert('⚠️ Device is offline. Offline records are safely stored locally and will sync once connected.');
         return false;
@@ -1403,6 +2086,12 @@ export async function manualCloudSync() {
 
     try {
         const pullOk = await pullFromFirebase();
+        if (isCloudWriteBlockedByVersion) {
+            if (typeof window !== 'undefined' && typeof window.forceAppUpdate === 'function') {
+                window.forceAppUpdate();
+            }
+            return false;
+        }
         const syncOk = await syncToFirebase();
 
         if (pullOk || syncOk) {
@@ -1442,7 +2131,11 @@ export async function manualCloudSync() {
 export function handleSyncStatusClick() {
     const el = document.getElementById('syncStatus');
     const text = el ? (el.textContent || '') : '';
-    if (text.includes('Auth') || text.includes('Security')) {
+    if (text.includes('Update Required')) {
+        if (typeof window !== 'undefined' && typeof window.forceAppUpdate === 'function') {
+            window.forceAppUpdate();
+        }
+    } else if (text.includes('Auth') || text.includes('Security')) {
         if (typeof window.openSettingsModal === 'function') {
             window.openSettingsModal();
         }
@@ -1453,8 +2146,9 @@ export function handleSyncStatusClick() {
 
 export function downloadFullBackup() {
     const backup = {
-        backupVersion: 1,
+        backupVersion: 2,
         app: 'FIA CLEAN & CARE',
+        appVersion: APP_VERSION,
         createdAt: new Date().toISOString(),
         data: {
             products: state.products || [],
@@ -1465,6 +2159,9 @@ export function downloadFullBackup() {
             cosPurchases: state.cosPurchases || [],
             cosSales: state.cosSales || [],
             packages: state.packages || [],
+            demands: state.demands || [],
+            orders: state.orders || [],
+            orderNotes: state.orderNotes || [],
             stockReturns: state.stockReturns || [],
             clearedDayBookEntries: state.clearedDayBookEntries || [],
             dayBookOpeningBalance: state.dayBookOpeningBalance || 0,
@@ -1510,7 +2207,7 @@ export function restoreFullBackup(event) {
             const valid = d && typeof d === 'object' && looksLikeFiaBackup &&
                 ['products', 'cosProducts', 'customers', 'purchases', 'expenses', 'cosPurchases', 'cosSales'].every(k => Array.isArray(d[k]));
             if (!valid) throw new Error('Invalid FIA CLEAN & CARE backup structure');
-            if (!confirm('Restore this backup? Current data on this device and cloud will be replaced.')) return;
+            if (!confirm('Restore this backup? Current data on this device and cloud will be replaced (a safety snapshot will be saved first).')) return;
             state.products = Array.isArray(d.products) ? d.products : [];
             state.cosProducts = Array.isArray(d.cosProducts) ? d.cosProducts : [];
             state.customers = Array.isArray(d.customers) ? d.customers : [];
@@ -1519,13 +2216,18 @@ export function restoreFullBackup(event) {
             state.cosPurchases = Array.isArray(d.cosPurchases) ? d.cosPurchases : [];
             state.cosSales = Array.isArray(d.cosSales) ? d.cosSales : [];
             state.packages = Array.isArray(d.packages) ? d.packages : [];
+            state.demands = Array.isArray(d.demands) ? d.demands : state.demands || [];
+            state.orders = Array.isArray(d.orders) ? d.orders : state.orders || [];
+            state.orderNotes = Array.isArray(d.orderNotes) ? d.orderNotes : state.orderNotes || [];
             state.stockReturns = Array.isArray(d.stockReturns) ? d.stockReturns : [];
             state.clearedDayBookEntries = Array.isArray(d.clearedDayBookEntries) ? d.clearedDayBookEntries : [];
             state.dayBookOpeningBalance = Number(d.dayBookOpeningBalance || 0);
             state.dayBookOpeningExpense = Number(d.dayBookOpeningExpense || 0);
             if (typeof d.appPin === 'string' && d.appPin) state.appPin = d.appPin;
+            state.deletedRecordIds = new Set();
+            state.archivedRecords = {};
             saveLocalStateSafely();
-            syncToFirebase();
+            syncToFirebase({ replaceAllLedger: true, skipInitialPullGuard: true });
             if (window.renderAll) window.renderAll();
             alert('Backup restored successfully!');
         } catch(err) {
@@ -1559,12 +2261,15 @@ if (typeof window !== 'undefined') {
     window.mergeCosSales = mergeCosSales;
     window.detectLocalUnsynced = detectLocalUnsynced;
     window.buildSyncPayload = buildSyncPayload;
+    window.buildPerRecordDeltaPatch = buildPerRecordDeltaPatch;
+    window.normalizeCloudSnapshotToCollections = normalizeCloudSnapshotToCollections;
+    window.ensureDailyCloudBackup = ensureDailyCloudBackup;
     window.attachRealtimeListener = attachRealtimeListener;
     window.updateBillingFormDisplays = updateBillingFormDisplays;
     window.fetchDirectCloudData = fetchDirectCloudData;
     window.fetchDirectCloudMeta = fetchDirectCloudMeta;
     window.pushDirectCloudData = pushDirectCloudData;
+    window.patchDirectCloudData = patchDirectCloudData;
     window.checkRemoteTimestampFast = checkRemoteTimestampFast;
     window.handleSyncStatusClick = handleSyncStatusClick;
 }
-

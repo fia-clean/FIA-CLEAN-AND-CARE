@@ -32,7 +32,8 @@ export const state = {
     currentCosBillItems: [],
     activePreviewCustomer: null,
     salesHistoryFilter: 'all',
-    deletedRecordIds: new Set()
+    deletedRecordIds: new Set(),
+    archivedRecords: {}
 };
 
 // State Change Subscribers
@@ -78,10 +79,26 @@ export function initTombstones() {
             if (Array.isArray(parsed)) {
                 parsed.forEach(x => {
                     const clean = sanitizeTombstoneKey(x);
-                    if (clean && !clean.startsWith('custname_') && !isBareBillNo(clean)) {
+                    // Only retain explicit record IDs; never suppress by customer/product/package names or fuzzy fingerprints
+                    if (
+                        clean &&
+                        !clean.startsWith('custname_') &&
+                        !clean.startsWith('prodname_') &&
+                        !clean.startsWith('pkgname_') &&
+                        !clean.startsWith('exp_fp_') &&
+                        !clean.startsWith('purch_fp_') &&
+                        !isBareBillNo(clean)
+                    ) {
                         state.deletedRecordIds.add(clean);
                     }
                 });
+            }
+        }
+        const savedArchived = localStorage.getItem('fia_archived_records');
+        if (savedArchived) {
+            const parsedArch = JSON.parse(savedArchived);
+            if (parsedArch && typeof parsedArch === 'object' && !Array.isArray(parsedArch)) {
+                state.archivedRecords = parsedArch;
             }
         }
     } catch(e) {}
@@ -91,6 +108,31 @@ export function initTombstones() {
     });
     try {
         localStorage.setItem('fia_deleted_ids', JSON.stringify(Array.from(state.deletedRecordIds)));
+    } catch(e) {}
+}
+
+export function archiveSoftDeletedRecord(collection, item) {
+    if (!collection || !item) return;
+    const key = String(item.id || (item.billNo ? ('bill_' + item.billNo) : '') || '').trim();
+    if (!key) return;
+    if (!state.archivedRecords || typeof state.archivedRecords !== 'object') {
+        state.archivedRecords = {};
+    }
+    if (!state.archivedRecords[collection] || typeof state.archivedRecords[collection] !== 'object') {
+        state.archivedRecords[collection] = {};
+    }
+    const now = Date.now();
+    state.archivedRecords[collection][key] = {
+        ...item,
+        id: item.id || key,
+        _deleted: true,
+        deletedAt: item.deletedAt || now,
+        savedAt: Math.max(Number(item.savedAt || 0), now)
+    };
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem('fia_archived_records', JSON.stringify(state.archivedRecords));
+        }
     } catch(e) {}
 }
 
@@ -117,9 +159,22 @@ export function unmarkIdDeleted(id) {
         state.deletedRecordIds.delete(cleanId);
         changed = true;
     }
+    if (state.archivedRecords && typeof state.archivedRecords === 'object') {
+        Object.keys(state.archivedRecords).forEach(col => {
+            const bucket = state.archivedRecords[col];
+            if (!bucket || typeof bucket !== 'object') return;
+            Object.keys(bucket).forEach(k => {
+                if (k.trim().toLowerCase() === rawId || (cleanId && k.trim().toLowerCase() === cleanId)) {
+                    delete bucket[k];
+                    changed = true;
+                }
+            });
+        });
+    }
     if (changed) {
         try {
             localStorage.setItem('fia_deleted_ids', JSON.stringify(Array.from(state.deletedRecordIds)));
+            localStorage.setItem('fia_archived_records', JSON.stringify(state.archivedRecords || {}));
         } catch(e) {}
     }
 }
@@ -134,8 +189,8 @@ export function getRecordFingerprints(item, type = null) {
     const fps = [];
     if (item.id) {
         fps.push(String(item.id).trim().toLowerCase());
+        return fps;
     }
-    // Note: Do not tombstone sequential billNo (CLN-xxxx) to prevent cross-bill suppression
     if (item.orderNo) {
         fps.push(String(item.orderNo).trim().toLowerCase());
         fps.push('ord_' + String(item.orderNo).trim().toLowerCase());
@@ -143,47 +198,46 @@ export function getRecordFingerprints(item, type = null) {
     if (item.barcode) {
         fps.push(String(item.barcode).trim().toLowerCase());
     }
-    // Only customer profile deletion (when there is no billNo) should tombstone the customer name
-    if ((type === 'customer' || type === 'direct_customer') && !item.billNo && (item.name || item.customer)) {
-        const nameStr = String(item.name || item.customer).trim().toLowerCase();
-        fps.push('custname_' + nameStr);
-        fps.push('custname_' + nameStr.replace(/\s+/g, ''));
-    }
-    // Product deletion tombstones product name
-    if (type === 'product' && item.name) {
-        fps.push('prodname_' + String(item.name).trim().toLowerCase());
-    }
-    // Package deletion tombstones package name
-    if (type === 'package' && item.name) {
-        fps.push('pkgname_' + String(item.name).trim().toLowerCase());
-    }
-    // Expense composite fingerprint: date + amount + title
-    if (item.amount && (item.title || item.category || item.desc)) {
-        const titleStr = String(item.title || item.category || item.desc || '').trim().toLowerCase();
-        const cleanDate = normalizeToDateKey(item.date) || '';
-        const amtStr = Number(item.amount || 0).toFixed(2);
-        fps.push(`exp_fp_${cleanDate}_${amtStr}_${titleStr}`);
-    }
-    // Purchase composite fingerprint: date + supplier + rawMaterial/item
-    if (item.supplierName || item.supplier || item.rawMaterial || item.item) {
-        const sName = String(item.supplierName || item.supplier || '').trim().toLowerCase();
-        const mat = String(item.rawMaterial || item.item || '').trim().toLowerCase();
-        const cleanDate = normalizeToDateKey(item.date) || '';
-        fps.push(`purch_fp_${cleanDate}_${sName}_${mat}`);
-    }
     return fps;
 }
 
+const TYPE_TO_COLLECTION = {
+    product: 'products',
+    cosProduct: 'cosProducts',
+    customer: 'customers',
+    direct_customer: 'customers',
+    purchase: 'purchases',
+    expense: 'expenses',
+    cosPurchase: 'cosPurchases',
+    cosSale: 'cosSales',
+    package: 'packages',
+    demand: 'demands',
+    order: 'orders',
+    orderNote: 'orderNotes',
+    stockReturn: 'stockReturns'
+};
+
 export function markRecordDeleted(item, type = null) {
     if (!item) return;
+    if (!item.id) {
+        item.id = generateUniqueRecordId(type || 'rec');
+    }
     item._deleted = true;
+    item.deletedAt = item.deletedAt || Date.now();
+    item.savedAt = Math.max(Number(item.savedAt || 0), Date.now());
     const fps = getRecordFingerprints(item, type);
     fps.forEach(fp => {
         const clean = sanitizeTombstoneKey(fp);
         if (clean) state.deletedRecordIds.add(clean);
     });
+    const col = TYPE_TO_COLLECTION[type];
+    if (col) {
+        archiveSoftDeletedRecord(col, item);
+    }
     try {
-        localStorage.setItem('fia_deleted_ids', JSON.stringify(Array.from(state.deletedRecordIds)));
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem('fia_deleted_ids', JSON.stringify(Array.from(state.deletedRecordIds)));
+        }
     } catch(e) {}
 }
 
@@ -790,6 +844,9 @@ export function saveLocalStateSafely() {
         localStorage.setItem('fia_daybook_opening_balance', String(state.dayBookOpeningBalance || 0));
         localStorage.setItem('fia_daybook_opening_expense', String(state.dayBookOpeningExpense || 0));
         localStorage.setItem('fia_app_pin', state.appPin || "1234");
+        if (state.archivedRecords && typeof state.archivedRecords === 'object') {
+            localStorage.setItem('fia_archived_records', JSON.stringify(state.archivedRecords));
+        }
     } catch (e) {
         console.warn('Local storage write failed:', e);
     }
@@ -968,8 +1025,10 @@ export function restoreSnapshot(snapKey) {
     state.dayBookOpeningExpense = Number(d.dayBookOpeningExpense || 0);
     if (typeof d.appPin === 'string' && d.appPin) state.appPin = d.appPin;
 
+    state.deletedRecordIds = new Set();
+    state.archivedRecords = {};
     notifyStateChange('snapshot_restored');
-    if (window.syncToFirebase) window.syncToFirebase();
+    if (window.syncToFirebase) window.syncToFirebase({ replaceAllLedger: true, skipInitialPullGuard: true });
     if (window.renderAll) window.renderAll();
     closeBackupModal();
     alert(`✓ Backup from ${dateStr} restored successfully!`);
@@ -1046,6 +1105,7 @@ if (typeof window !== 'undefined') {
     window.sortByNameAsc = sortByNameAsc;
     window.toTitleCase = toTitleCase;
     window.markRecordDeleted = markRecordDeleted;
+    window.archiveSoftDeletedRecord = archiveSoftDeletedRecord;
     window.markIdDeleted = markIdDeleted;
     window.unmarkIdDeleted = unmarkIdDeleted;
     window.isItemDeleted = isItemDeleted;

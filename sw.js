@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fia-clean-care-v52.0.8';
+const CACHE_NAME = 'fia-clean-care-v53.0.0';
 
 // Static core assets to pre-cache immediately on service worker install
 const PRECACHE_ASSETS = [

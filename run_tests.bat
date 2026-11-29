@@ -4,7 +4,7 @@ color 0A
 
 echo ====================================================================
 echo             FIA CLEAN & CARE - AUTOMATED REGRESSION TESTS
-echo                  Version: v52.0.8 (Unified Accounting Engine)
+echo                  Version: v53.0.0 (Locked Per-Record Ledger)
 echo ====================================================================
 echo.
 
@@ -15,13 +15,13 @@ echo.
 
 where bun >nul 2>nul
 if %errorlevel% equ 0 (
-    bun tests/accounting-engine.test.js && bun tests/product-analysis.test.js
+    bun tests/accounting-engine.test.js && bun tests/product-analysis.test.js && bun tests/sync-ledger.test.js
     goto check_result
 )
 
 where node >nul 2>nul
 if %errorlevel% equ 0 (
-    node tests/accounting-engine.test.js && node tests/product-analysis.test.js
+    node tests/accounting-engine.test.js && node tests/product-analysis.test.js && node tests/sync-ledger.test.js
     goto check_result
 )
 
